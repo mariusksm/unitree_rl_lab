@@ -1685,3 +1685,11 @@ In case of conflicts: **code > this spec > other context documents.**
 - Not built, noted for the evaluation: Unified 7's play config cannot end an episode by the wrists while waiting, the pilot's and the sixth run's can (Section 7.3); a ball that leaves the hands in the last 0.4 s of the hold phase still ends as caught.
 - **Not tested when this was written:** test round 10 (config dump, std bound from iteration 2, checkpoint and resume, K3 check with the curriculum terms, regression of Unified run 6) was started on workstation 2 and is not read (`~/tmp/u7/r10_round10.txt`). The review of K1, the evaluation switches (K10) and the MuJoCo pilot were interrupted; `scripts/rsl_rl/eval_catch.py` and `sim2sim/run.py` hold unfinished work in the working tree and are not part of this commit.
 - Files: `BC/agents/capped_ppo.py`, `BC/mdp/{commands/ball_command,commands/motion_command,curriculums,events,rewards}.py`, `BC/robots/g1_29dof/unified/unified7_env_cfg.py`, `scripts/rsl_rl/train.py`.
+
+### 2026-12-02: Unified 7: test round 10 read (changes after the review)
+- The round that was open at the entry above ran through without an error on workstation 2 (`~/tmp/u7/r10_round10.txt`), on the committed code.
+- Config dump: no changed value and no removed key in an existing task. Unified run 6 on fixed throw list 1: identical per-throw records.
+- K7: with the bound set from iteration 2 (`agent.algorithm.std_cap=[[2,0.5]]`) the action std goes 1.00, 0.50, 0.50, 0.50, 0.50 and `std_cap` is logged from then on; the bound had never run before.
+- K5: the checkpoint carried the difficulty (0.80), the resumed run continued at 0.80 and 0.92; with the throws drawn again after the restore its first iteration no longer logs the zeros of the start-up reset.
+- `check_out_of_play.py --share 0.15 --keep_curriculum` (robot pinned to the reference): no throw beyond reach confirmed, all ended by `ball_let_go`; of 131 throws in play 120 ended by `ball_dropped` and counted as failures (success rate 0.02); all 145 first floor contacts marked as the loss. The monitor's rates are 0 for the pinned robot and 0.86 against 0.78 before the launch for an untrained policy.
+
