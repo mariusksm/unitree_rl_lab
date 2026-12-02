@@ -164,6 +164,8 @@ class MotionCommand(CommandTerm):
         new cycle even when the new start time lies after the old one."""
         self.cycle_start_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         """Time step at which each env's current cycle started."""
+        self.fixed_start = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        """This cycle started in the fixed pose (``start_pose``) instead of the reference's; for the evaluation."""
         self.stand_still = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         """The reference of this cycle keeps standing in its waiting pose: its frame stops at the end of the lead-in
         (without a lead-in: the first frame) while ``time_steps`` runs on, so the cycle keeps its length and timing.
@@ -333,6 +335,11 @@ class MotionCommand(CommandTerm):
             for name in self._resolve_start_bin_terms():
                 at_start = self._env.termination_manager.get_term(name)[failed]
                 steps = torch.where(at_start, self.cycle_start_steps[failed], steps)
+            if self.cfg.start_bin_lost_command is not None:
+                # a throw that was lost before the episode ended counts where its cycle started, whatever ended the
+                # episode after it (leaving the reference while going after the lost ball)
+                lost = self._env.command_manager.get_term(self.cfg.start_bin_lost_command).throw_failed[failed]
+                steps = torch.where(lost, self.cycle_start_steps[failed], steps)
             bins = torch.clamp((steps * self.bin_count) // lengths, 0, self.bin_count - 1)
             flat = torch.bincount(self.clip_ids[failed] * self.bin_count + bins, minlength=num_clips * self.bin_count)
             self._current_bin_failed[:] = flat.view(num_clips, self.bin_count).float()
@@ -427,6 +434,8 @@ class MotionCommand(CommandTerm):
             # reference's place and heading, joints at rest (drawn last, so the stream of the other draws stays)
             ids = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
             fixed = ids[torch.rand(len(ids), device=self.device) < self.cfg.start_pose_prob]
+            self.fixed_start[ids] = False
+            self.fixed_start[fixed] = True
             if len(fixed) > 0:
                 noise = self.cfg.start_pose_noise
                 pose = self._start_pose + sample_uniform(-noise, noise, (len(fixed), self.robot.num_joints), self.device)
@@ -566,8 +575,9 @@ class MotionCommandCfg(CommandTermCfg):
     """Joint pose (joint-name regex -> rad, every other joint 0) in which a share of the cycles starts instead of the
     reference's pose of the start frame: the FixStand pose in which the deploy FSM hands the robot to the policy
     (``DEPLOY_STAND_POSE`` of the Advanced config). The robot then stands upright at the reference's place and
-    heading with zero joint velocities and has to get into the reference's pose by itself. Cycles start before the
-    launch, where the reference stands and waits, so the two poses are close."""
+    heading with zero joint velocities and has to get into the reference's pose by itself. Its root keeps the
+    velocity noise of every cycle start (``velocity_range``), although FixStand hands over at rest. Cycles start
+    before the launch, where the reference stands and waits, so the two poses are close."""
     start_pose_prob: float = 0.0
     """Share of the cycles (resets and clip ends) that start in ``start_pose``."""
     start_pose_noise: float = 0.05
@@ -585,6 +595,13 @@ class MotionCommandCfg(CommandTermCfg):
     (Unified: the ball terms). A cycle that starts after the throw gets no ball, so counting a drop where it happens
     steers the starts away from the throws; counted at the start, a clip where the ball falls gets more cycles with a
     throw. Disabled terms are skipped, unknown names raise."""
+
+    start_bin_lost_command: str | None = None
+    """Name of a ball command (``track_loss``): a failure of an episode whose throw was already lost
+    (``throw_failed``) is counted in the bin where its cycle started as well, whatever termination ended it. Since a
+    loss ends the episode only after a window, half of the losses of the sixth run's actor ended by a tracking
+    termination inside it (the robot went after the ball), which ``start_bin_failure_terms`` counts where it
+    happened, in the hold phase, where no cycle starts. None: only the terms above."""
 
     anchor_visualizer_cfg: VisualizationMarkersCfg = FRAME_MARKER_CFG.replace(prim_path="/Visuals/Command/pose")
     anchor_visualizer_cfg.markers["frame"].scale = (0.2, 0.2, 0.2)

@@ -9,9 +9,9 @@ which the pilot of 2026-11-24 trained), so each can be checked and switched off 
   perception assumed for the live pipeline. It has to be in before the run starts: an actor's input cannot change
   afterwards.
 - **K2** the arms are tied to the reference only once the robot has seen the throw; the held end pose lasts 1 s longer.
-- **K3** the ball that is not in play: the thrower's wind-up before a reported throw and no gap at its release;
-  in training also 15 % of the throws beyond reach in three directions, with the reference standing, and a ball that
-  bounces on the floor.
+- **K3** the ball that is not in play: the thrower's wind-up before a reported throw and no gap at its release, and
+  a ball that has met the floor ends its attempt; in training also 15 % of the throws beyond reach in three
+  directions, with the reference standing, and a ball that bounces on the floor.
 - **K4** a reward for a first palm contact in which the ball stays with the hands.
 - **K5** the difficulty of throws and perception rises with success instead of with the training steps, and its
   state is saved with the checkpoints (training only).
@@ -103,11 +103,15 @@ NOT_FEET_BODY_NAMES = r"^(?!.*_ankle_roll_link$).+$"
 INTERCEPTION_STD_VEL = 3.0
 PALM_CONTACT = {"weight": 4.0, "std": 2.0, "window_s": 0.25}
 
-# ── K9: a livelier ball. The real ball is not measured and may not be changed (decision 5 of the plan: it counts as
-#    rather hard); foam and air balls bounce with 0.4-0.8 on a hard surface. PhysX applies restitution only above the
-#    scene's bounce threshold and averages the ball's value with that of the arm link it hits (0-0.5 per shape), so
-#    0.2-1.0 on the ball gives 0.1-0.75 at the hands (0.1-0.55 before) ──
-BALL_RESTITUTION_RANGE = (0.2, 1.0)
+# ── K9: a livelier ball. The real ball may not be changed (decision 5 of the plan). Its bounce on the hard lab floor
+#    was measured on 2026-12-02 (drop from 1.05 m, flight times from the sound track of the video): restitution 0.60
+#    at 4.5 m/s, rising to 0.66 at 2.7 m/s and 0.77 at 0.5 m/s; eight bounces. PhysX has one value for all speeds,
+#    applies it only above the scene's bounce threshold, multiplies the ball's value with the floor's
+#    (FLOOR_RESTITUTION) and averages it with that of the arm link it hits (0-0.5 per shape, 0.25 in the mean over a
+#    hand's shapes). 0.5-1.0 on the ball gives 0.40-0.80 on the floor, around the measurement, and 0.38-0.63 at the
+#    hands in the mean (0.25-0.75 per shape), which is an estimate: the ball on the rubber hand is not measured.
+#    Until the measurement the range was 0.2-1.0 (0.2-0.6 in the runs before) ──
+BALL_RESTITUTION_RANGE = (0.5, 1.0)
 
 # ── K5: the curriculum. The runs before widened throws, perception and hold rules linearly between the env steps
 #    50 000 and 250 000, whether or not the policy kept up (the sixth run fell from 69 to 40 % catches around iteration
@@ -123,7 +127,11 @@ DIFFICULTY_EASY = {**_STEP_CURRICULUM["easy"], "obs_pos_noise_std": 0.0}
 DIFFICULTY_FINAL = {**_STEP_CURRICULUM["final"], "obs_pos_noise_std": 0.005}
 DIFFICULTY_PER_THROW = ("throw_distance_range", "throw_direction_range", "velocity_noise")
 DIFFICULTY_FAILURES = ("ball_dropped", "anchor_pos", "anchor_ori", "ee_body_pos")
-DIFFICULTY_GATE = {"up": 0.7, "down": 0.5, "step": 1e-4, "smoothing": 0.01}
+# step: 1e-4 per call (the stages D and E, 4000 iterations) takes the difficulty from 0.5 to 1 in 210 iterations, and
+# the outcomes lag their throws by a cycle; 2e-5 takes about 1050 and overshoots by a fifth of that
+DIFFICULTY_GATE = {"up": 0.7, "down": 0.5, "step": 2e-5, "smoothing": 0.01}
+# half of the throws at the difficulty itself, the other half spread below it (BallCommandCfg.level_frontier_share)
+DIFFICULTY_FRONTIER_SHARE = 0.5
 DIFFICULTY_FLOOR_MAX = 0.5
 
 
@@ -143,6 +151,8 @@ class Unified7CurriculumCfg:
             **DIFFICULTY_GATE,
         },
     )
+    # logs only: leaving the reference with and without a ball in view that is not in play
+    out_of_play = CurrTerm(func=mdp.out_of_play_monitor, params={"command_name": "ball_throw"})
 
 
 # ── K8: share of the cycles that start in the FixStand pose. On the robot the policy takes over from FixStand, and the
@@ -169,6 +179,16 @@ def apply_mirrored_clips(cfg):
 def apply_success_curriculum(cfg):
     """K5: the curriculum by success (``Unified7CurriculumCfg``) instead of the one by training steps."""
     cfg.curriculum = Unified7CurriculumCfg()
+    cfg.commands.ball_throw.level_frontier_share = DIFFICULTY_FRONTIER_SHARE
+
+
+def apply_loss_at_cycle_start(cfg):
+    """After a loss: the adaptive sampling counts a failure where the cycle started, whatever termination ended the
+    episode (``MotionCommandCfg.start_bin_lost_command``; adopted from the plan of 2026-11-20), and the pushes are
+    at full strength again, also for a throw that is not in play."""
+    cfg.commands.motion.start_bin_lost_command = "ball_throw"
+    # pushes at full strength once the ball is out of play (lost, or a throw beyond reach), as while waiting
+    cfg.events.push_robot.params["full_when_out_of_play"] = True
 
 
 def apply_fixstand_starts(cfg):
@@ -182,13 +202,13 @@ def apply_fixstand_starts(cfg):
 
 
 def apply_free_arms(cfg):
-    """K2: the arm bodies are tied to the reference (tracking rewards, wrist termination) only once the robot has seen
-    this throw's ball flying, the termination ``ARM_GRACE_S`` later; the held end pose lasts ``END_HOLD_EXTRA_S``
-    longer."""
-    gate = {"free_body_names": ARM_BODY_NAMES, "ball_command_name": "ball_throw"}
+    """K2: the arm bodies are tied to the reference (tracking rewards, wrist termination) only ``ARM_GRACE_S`` after
+    the robot has seen this throw's ball flying, and not at all in a cycle whose reference keeps standing; the held end
+    pose lasts ``END_HOLD_EXTRA_S`` longer."""
+    gate = {"free_body_names": ARM_BODY_NAMES, "ball_command_name": "ball_throw", "grace_s": ARM_GRACE_S}
     for name in ("motion_body_pos", "motion_body_ori", "motion_body_lin_vel", "motion_body_ang_vel", "motion_hand_pos"):
         getattr(cfg.rewards, name).params.update(gate)
-    cfg.terminations.ee_body_pos.params.update({**gate, "grace_s": ARM_GRACE_S})
+    cfg.terminations.ee_body_pos.params.update(gate)
     cfg.commands.motion.end_hold_s = END_HOLD_S + END_HOLD_EXTRA_S
 
 
@@ -208,15 +228,22 @@ def apply_soft_contact(cfg):
     )
 
 
-def apply_ball_out_of_play(cfg, training: bool):
-    """K3: the wind-up before a reported throw and no gap at its release; with ``training`` also the throws beyond
-    reach (reference standing, not in play, their loss a truncation) and the floor a ball bounces on."""
+def apply_windup(cfg):
+    """K3: a ball that is reported before its throw follows a recorded wind-up of the thrower and stays reported
+    through the release; a ball that has met the floor ends its attempt, also when it bounces up again (decision of
+    2026-12-02)."""
     cmd = cfg.commands.ball_throw
     cmd.windup_paths = WINDUP_PATHS
     cmd.report_through_release = True
-    if not training:
-        return
-    cmd.unreachable_share = UNREACHABLE_SHARE
+    cmd.floor_ends_throw = True
+
+
+def apply_throws_beyond_reach(cfg, share: float = UNREACHABLE_SHARE):
+    """K3: ``share`` of the cycles get a throw beyond reach (to the side, short, over the head), with the reference
+    standing in its waiting pose and the throw not in play; its loss ends the episode as the truncation
+    ``ball_let_go``."""
+    cmd = cfg.commands.ball_throw
+    cmd.unreachable_share = share
     cmd.unreachable_kinds = UNREACHABLE_KINDS
     cmd.unreachable_lateral_range = UNREACHABLE_LATERAL_RANGE
     cmd.unreachable_not_in_play = True
@@ -226,7 +253,11 @@ def apply_ball_out_of_play(cfg, training: bool):
         time_out=True,
         params={"command_name": "ball_throw", "wait_s": POST_LOSS_S, "motion_command_name": "motion"},
     )
-    # the floor: the ball rebounds, the feet do not (their shapes drawn without restitution, the other links as before)
+
+
+def apply_bouncing_floor(cfg):
+    """K3: the ball rebounds from the floor, the feet do not (their shapes are drawn without restitution in an event
+    of their own, the other links as before)."""
     cfg.scene.terrain.physics_material.restitution = FLOOR_RESTITUTION
     cfg.sim.physics_material = cfg.scene.terrain.physics_material
     material = cfg.events.physics_material.params
@@ -244,6 +275,15 @@ def apply_ball_out_of_play(cfg, training: bool):
     )
 
 
+def apply_ball_out_of_play(cfg, training: bool):
+    """K3: the wind-up before a reported throw, no gap at its release and the floor that ends an attempt; with
+    ``training`` also the throws beyond reach and the floor a ball bounces on."""
+    apply_windup(cfg)
+    if training:
+        apply_throws_beyond_reach(cfg)
+        apply_bouncing_floor(cfg)
+
+
 def apply_lively_ball(cfg):
     """K9: the ball rebounds at low speeds too (bounce threshold 0.1 m/s as in Advanced-B, PhysX's default is 0.5),
     and its restitution is drawn up to ``BALL_RESTITUTION_RANGE``."""
@@ -256,6 +296,7 @@ def apply_unified7(cfg, training: bool):
     change what is trained on (clips, start poses, the ball's liveliness); the play config leaves them out."""
     if training:
         apply_success_curriculum(cfg)  # K5
+        apply_loss_at_cycle_start(cfg)
         apply_mirrored_clips(cfg)  # K6
         apply_fixstand_starts(cfg)  # K8
         apply_lively_ball(cfg)  # K9

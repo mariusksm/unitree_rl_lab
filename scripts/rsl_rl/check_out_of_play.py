@@ -24,6 +24,9 @@ parser.add_argument("--task", type=str, default="Unitree-G1-29dof-BallCatch-Unif
 parser.add_argument("--num_envs", type=int, default=64)
 parser.add_argument("--steps", type=int, default=2000)
 parser.add_argument("--share", type=float, default=1.0, help="Share of the throws aimed beyond reach.")
+parser.add_argument("--keep_curriculum", action="store_true",
+                    help="Keep the task's curriculum terms (its easy throws) and print what they log at the end: the "
+                         "pinned robot catches nothing, so every throw in play is a counted failure.")
 parser.add_argument("--out", type=str, required=True, help="Result file (.json).")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -70,7 +73,8 @@ def spread(values, digits: int = 2) -> str:
 
 def main():
     cfg = parse_env_cfg(args_cli.task, num_envs=args_cli.num_envs)
-    cfg.curriculum = None  # the final throw distribution
+    if not args_cli.keep_curriculum:
+        cfg.curriculum = None  # the final throw distribution
     if getattr(cfg.events, "push_robot", None) is not None:
         cfg.events.push_robot = None
     cfg.observations.policy.enable_corruption = False
@@ -89,6 +93,7 @@ def main():
     shoulder_ids = robot.find_bodies(SHOULDERS, preserve_order=True)[0]
     tm = ue.termination_manager
     radius = float(cfg.scene.ball.spawn.radius)
+    loss_height = float(cmd_cfg.loss_height)
     zeros6 = torch.zeros(ue.num_envs, 6, device=ue.device)
 
     def pin() -> torch.Tensor:
@@ -166,7 +171,8 @@ def main():
                      "not_in_play": bool(R["not_in_play"][t0, e]), "shown": bool(R["shown"][t0, e]),
                      "end": end_reason[t1, e] if R["reset"][t1, e] else "cycle_end"}
             # the planned arrival, interpolated between the two control steps around it
-            since, flight = R["since_throw"][span, e], float(R["flight_time"][t0, e])
+            # the command counts the launch step itself, when the ball has not flown yet: one step less is the flight
+            since, flight = R["since_throw"][span, e] - dt, float(R["flight_time"][t0, e])
             after = np.nonzero(since >= flight)[0]
             if len(after) and after[0] > 0:
                 k = after[0]
@@ -188,6 +194,9 @@ def main():
                     throw["rebound"] = float(speed_out / speed_in)
                     throw["rebound_expected"] = float(ball_restitution[e] * floor.restitution)
                     throw["floor_contact"] = rel[k, :2].tolist()
+                    # is the contact marked as the loss at this step, and would the height rule alone have seen it?
+                    throw["loss_at_contact"] = bool(R["failed"][span, e][k])
+                    throw["below_loss_height"] = bool((pos[: k + 1, 2] < loss_height).any())
                     break
             # the reported ball around the release: a measurement at every step, and how far it moves per step
             same_cycle = t0 >= 30 and R["cycle"][t0 - 30, e] == R["cycle"][t0, e] and not R["reset"][t0 - 30 : t0, e].any()
@@ -268,6 +277,14 @@ def main():
         summary["report"] = {"throws": len(shown), "gap_steps": gaps, "speed_median": np.median(speeds, axis=0).tolist(),
                              "at_release_max": float(max(t["report_at_release"] for t in shown))}
 
+    contacts = [t for t in throws if "loss_at_contact" in t]
+    if contacts:
+        marked = sum(t["loss_at_contact"] for t in contacts)
+        by_height = sum(t["below_loss_height"] for t in contacts)
+        print(f"  first floor contact ({len(contacts)} throws): marked as the loss at that step in {marked}; the ball "
+              f"was below loss_height ({loss_height} m) at a control step up to there in {by_height} (what the height "
+              f"rule alone sees); floor_ends_throw = {cmd_cfg.floor_ends_throw}")
+        summary["floor_contact"] = {"throws": len(contacts), "marked": marked, "below_loss_height": by_height}
     rebounds = np.array([(t["rebound"], t["rebound_expected"]) for t in throws if "rebound" in t])
     print(f"  materials: floor restitution {floor.restitution} ({floor.restitution_combine_mode}), ball restitution "
           f"{ball_restitution.min():.2f}-{ball_restitution.max():.2f}, feet shapes "
@@ -287,6 +304,10 @@ def main():
         summary["rebound"] = {"throws": len(rebounds), "measured_median": float(np.median(rebounds[:, 0])),
                               "expected_median": float(np.median(rebounds[:, 1])),
                               "ratio": [float(np.min(ratio)), float(np.median(ratio)), float(np.max(ratio))]}
+    if args_cli.keep_curriculum:
+        logged = {k: float(v) for k, v in ue.extras.get("log", {}).items() if k.startswith("Curriculum/")}
+        print("  curriculum terms at the end: " + ", ".join(f"{k[11:]} {v:.3f}" for k, v in sorted(logged.items())))
+        summary["curriculum"] = logged
     with open(args_cli.out, "w") as f:
         json.dump(summary, f, indent=1)
     print(f"[out of play] -> {args_cli.out}", flush=True)

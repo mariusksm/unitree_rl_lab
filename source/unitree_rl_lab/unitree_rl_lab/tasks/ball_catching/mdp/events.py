@@ -21,6 +21,7 @@ def push_by_setting_velocity_phased(
     ball_phase_scale_final: float | None = None,
     difficulty: float = 0.0,
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    full_when_out_of_play: bool = False,
 ):
     """``push_by_setting_velocity`` with the velocity range scaled by ``ball_phase_scale`` once the ball is launched
     (flight, catch and hold phase); full strength while waiting for the throw.
@@ -32,10 +33,18 @@ def push_by_setting_velocity_phased(
     With ``ball_phase_scale_final`` (Advanced-D) the share in the ball phase is drawn per push: ``ball_phase_scale``
     plus a level uniform in [0, ``difficulty``] times the way to ``ball_phase_scale_final``. The success-gated
     curriculum (``mdp.success_gated_difficulty``) raises ``difficulty``; weaker pushes stay in the mix.
+
+    ``full_when_out_of_play`` (Unified 7): full strength also once the throw is lost (``throw_failed``) and for a throw
+    that is not in play (``not_in_play``), as while waiting.
     """
     if env_ids is None:
         env_ids = torch.arange(env.scene.num_envs, device=env.device)
-    launched = env.command_manager.get_term(command_name).launched[env_ids]
+    command = env.command_manager.get_term(command_name)
+    launched = command.launched[env_ids]
+    if full_when_out_of_play:
+        # a ball that is lost or was never in play is not held: nothing has to follow the push, and standing next to
+        # such a ball under pushes is what the robot has to do
+        launched = launched & ~(command.throw_failed[env_ids] | command.not_in_play[env_ids])
     waiting_ids, ball_ids = env_ids[~launched], env_ids[launched]
     if len(waiting_ids) > 0:
         push_by_setting_velocity(env, waiting_ids, velocity_range, asset_cfg)

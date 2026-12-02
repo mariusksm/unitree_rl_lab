@@ -265,3 +265,58 @@ class success_gated_difficulty(ManagerTermBase):
                 self.difficulty = max(0.0, self.difficulty - step)
             self._apply(env, target, command_name)
         return {"difficulty": self.difficulty, "success_rate": self.success_rate}
+
+
+class out_of_play_monitor(ManagerTermBase):
+    """Logs only, changes nothing: does the robot leave its reference more often when a ball that is not in play is
+    in view? (Unified 7; the plan's check that the visible ball is learned from scratch, read during the run instead
+    of at an evaluation.)
+
+    Four rates, each the share of the episodes of its group that ended by one of ``leave_terms`` (the tracking
+    terminations), as the ratio of two exponential moving averages over the calls (``smoothing``):
+
+    - ``wait_left_shown`` / ``wait_left_unseen``: the episode ended before its throw was launched, among the episodes
+      whose ball was reported in the thrower's hand / not reported before the launch;
+    - ``loss_left_visible`` / ``loss_left_hidden``: among the episodes that ended after their throw was lost, with
+      the lost ball still reported / hidden from then on.
+
+    A policy that ignores a ball that is not in play has equal rates within each pair. Throws beyond reach are part
+    of the second pair. Logged as ``Curriculum/<term>/<rate>``; the values of the first calls are noisy.
+    """
+
+    def __init__(self, cfg: CurriculumTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self.command = env.command_manager.get_term(cfg.params.get("command_name", "ball_throw"))
+        names = ("wait_left_shown", "wait_left_unseen", "loss_left_visible", "loss_left_hidden")
+        self._hits = dict.fromkeys(names, 0.0)
+        self._count = dict.fromkeys(names, 0.0)
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        env_ids: Sequence[int],
+        leave_terms: tuple = ("anchor_pos", "anchor_ori", "ee_body_pos"),
+        smoothing: float = 0.02,
+        command_name: str = "ball_throw",
+    ) -> dict[str, float]:
+        tm, command = env.termination_manager, self.command
+        if env.common_step_counter == 0:  # the reset at start-up ends no episode
+            return {name: 0.0 for name in self._hits}
+        left = torch.zeros(len(env_ids), dtype=torch.bool, device=env.device)
+        for name in leave_terms:
+            if name in tm.active_terms:
+                left = left | tm.get_term(name)[env_ids]
+        launched, lost = command.launched[env_ids], command.throw_failed[env_ids]
+        shown, hidden = command._show_parked[env_ids], command._hide_lost[env_ids]
+        groups = {
+            "wait_left_shown": (shown, left & ~launched),
+            "wait_left_unseen": (~shown, left & ~launched),
+            "loss_left_visible": (lost & ~hidden, left),
+            "loss_left_hidden": (lost & hidden, left),
+        }
+        out = {}
+        for name, (member, hit) in groups.items():
+            self._count[name] += smoothing * (float(member.sum()) - self._count[name])
+            self._hits[name] += smoothing * (float((member & hit).sum()) - self._hits[name])
+            out[name] = self._hits[name] / self._count[name] if self._count[name] > 1e-9 else 0.0
+        return out

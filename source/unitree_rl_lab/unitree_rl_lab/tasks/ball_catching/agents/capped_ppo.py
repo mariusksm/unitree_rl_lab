@@ -70,6 +70,10 @@ class CappedPPO(PPO):
                 distribution.std_param.clamp_(max=cap)
             elif hasattr(distribution, "log_std_param"):
                 distribution.log_std_param.clamp_(max=float(torch.log(torch.tensor(cap))))
+            else:  # a bound that silently does nothing would only show after hours
+                raise AttributeError(
+                    f"CappedPPO: {type(distribution).__name__} has neither std_param nor log_std_param to bound"
+                )
 
     def save(self) -> dict:
         saved = super().save()

@@ -237,10 +237,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             runner.load(resume_path, load_cfg={"actor": True, "critic": False, "optimizer": False, "iteration": False})
         else:
             infos = runner.load(resume_path)
+            restored = False
             for name, state in ((infos or {}).get("curriculum_state") or {}).items():
                 if name in stateful_curricula():
                     stateful_curricula()[name].load_state(state)
+                    restored = True
                     print(f"[INFO]: Curriculum '{name}' continues at {state}")
+            if restored:
+                # the throws of the reset at start-up were drawn before the state came back, at the difficulty of a
+                # fresh run: their easy outcomes would lift the success rate. Draw every robot's throw again
+                env.reset()
             # step-based curricula read common_step_counter, which a new process starts at 0: continue them at the
             # checkpoint's iteration instead of restarting from the easy settings (not with --finetune: new task)
             env.unwrapped.common_step_counter = runner.current_learning_iteration * agent_cfg.num_steps_per_env

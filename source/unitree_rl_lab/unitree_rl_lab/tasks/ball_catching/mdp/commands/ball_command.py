@@ -270,6 +270,7 @@ class BallCommand(CommandTerm):
         ``loss_distance``); the robot waits ``loss_settle_range`` before the next throw is armed."""
         self.failed_now = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         """``rethrow_after_loss``: the ball was lost in the last update (true on one step per lost throw)."""
+        self._prev_ball_vel_z = torch.zeros(self.num_envs, device=self.device)  # floor_ends_throw: for the bounce test
         self._settle_left = torch.zeros(self.num_envs, device=self.device)
         self.time_since_loss = torch.zeros(self.num_envs, device=self.device)
         """Seconds since the throw was lost (``rethrow_after_loss`` or ``track_loss``); 0 while it is not."""
@@ -437,6 +438,10 @@ class BallCommand(CommandTerm):
     def catch_complete(self) -> torch.Tensor:
         """The confirmed catch has lasted ``hold_after_catch_s``: the throw succeeded, shape (num_envs,)."""
         held = self.steps_since_confirm.float() * self._env.step_dt >= self.cfg.hold_after_catch_s - 1e-6
+        if self.cfg.floor_ends_throw:
+            # a ball that was confirmed and then lost in the hold phase did not succeed: where a loss ends the episode
+            # only later (track_loss), the hold time would otherwise run out first and count the throw as caught
+            return self.confirmed & held & ~self.throw_failed
         return self.confirmed & held
 
     @property
@@ -504,6 +509,9 @@ class BallCommand(CommandTerm):
         # success-gated curriculum (Advanced-E): each throw draws a level in [0, difficulty] and interpolates the bounds
         # of the staged ranges from their easy (``*_range``) to their hard values (``*_range_hard``)
         level = torch.rand(n, device=device) * cfg.difficulty
+        if cfg.level_frontier_share > 0.0:
+            at_frontier = torch.rand(n, device=device) < cfg.level_frontier_share
+            level = torch.where(at_frontier, torch.full_like(level, cfg.difficulty), level)
         self._level[env_ids] = level
 
         def staged(easy: tuple[float, float], hard: tuple[float, float] | None) -> torch.Tensor:
@@ -739,6 +747,10 @@ class BallCommand(CommandTerm):
         if self.cfg.staged_easy and "velocity_noise" in self.cfg.staged_easy:
             easy = float(self.cfg.staged_easy["velocity_noise"])
             noise = (easy + self._level[env_ids] * (noise - easy)).unsqueeze(1)
+        if self.cfg.unreachable_not_in_play:
+            # a throw that is not in play passes where its kind puts it: with the launch noise (0.1 m/s is 6-11 cm at
+            # the arrival) 15 % of the throws to the side came down in the band that is left to the continuation
+            noise = noise * (~self.not_in_play[env_ids]).float().unsqueeze(1)
         throw_vel += torch.randn(n, 3, device=self.device) * noise
 
         root_state = torch.cat(
@@ -861,7 +873,15 @@ class BallCommand(CommandTerm):
         ball = self.ball.data.root_pos_w
         ground_z = self._env.scene.env_origins[:, 2]
         away = torch.norm(ball[:, :2] - self.robot.data.root_pos_w[:, :2], dim=-1) > cfg.loss_distance
-        self.failed_now = self.launched & ~self.throw_failed & ((ball[:, 2] - ground_z < cfg.loss_height) | away)
+        at_floor = ball[:, 2] - ground_z < cfg.loss_height
+        if cfg.floor_ends_throw:
+            # on a floor with restitution a fast ball is below loss_height for less than a control step: a ball that
+            # fell at the last step and rises now, this low, has met the floor in between
+            vel_z = self.ball.data.root_lin_vel_w[:, 2]
+            low = ball[:, 2] - ground_z < cfg.loss_bounce_height
+            at_floor = at_floor | ((self._prev_ball_vel_z < -cfg.loss_bounce_speed) & (vel_z > 0.0) & low)
+            self._prev_ball_vel_z = vel_z.clone()
+        self.failed_now = self.launched & ~self.throw_failed & (at_floor | away)
         if self.failed_now.any():
             ids = self.failed_now.nonzero(as_tuple=False).flatten()
             self.throw_failed[ids] = True
@@ -950,6 +970,9 @@ class BallCommand(CommandTerm):
         cfg = self.cfg
         if cfg.unreachable_not_in_play:
             in_flight = in_flight & ~self.not_in_play
+        if cfg.floor_ends_throw:
+            # the attempt is over once the ball was lost (at the floor, or flown past): nothing counts as held after it
+            in_flight = in_flight & ~self.throw_failed
         ball_pos = self.ball.data.root_pos_w
         ball_vel = self.ball.data.root_lin_vel_w
         root_pos = self.robot.data.root_pos_w
@@ -1246,6 +1269,12 @@ class BallCommandCfg(CommandTermCfg):
     difficulty: float = 0.0
     """Difficulty in [0, 1] of the staged ranges (0: the easy ranges only). Set at runtime by the curriculum."""
 
+    level_frontier_share: float = 0.0
+    """Share of the throws whose level is ``difficulty`` itself instead of uniform in [0, ``difficulty``]. A level
+    widens a range, and the throw is then drawn inside it, so with uniform levels alone the far end stays rare even at
+    difficulty 1: releases beyond 3.75 m are 12 % of Unified 7's throws against 42 % with every throw at level 1,
+    which is what an evaluation throws. 0: uniform levels only (Advanced-E)."""
+
     staged_easy: dict | None = None
     """Easy values of further fields that are staged per throw (the curriculum ``mdp.throw_difficulty`` of Unified 7
     sets it): ``throw_distance_range``, ``throw_direction_range`` and ``velocity_noise``. A throw at level l draws from
@@ -1426,6 +1455,30 @@ class BallCommandCfg(CommandTermCfg):
     loss_distance: float = 6.0
     """``rethrow_after_loss``: the ball is lost farther than this (m, horizontal) from the robot, as ``ball_missed``."""
 
+    floor_ends_throw: bool = False
+    """A ball that has met the floor ends its catch attempt, whatever it does after that (decision of 2026-12-02: a
+    ball that bounces once and could then still be caught is no case). With ``track_loss`` or ``rethrow_after_loss``:
+
+    - the loss is also marked when the ball bounced off the floor between two control steps (it fell faster than
+      ``loss_bounce_speed`` at the last step and rises now, below ``loss_bounce_height``). On a floor with restitution
+      a ball at 5 m/s is below ``loss_height`` for 10 ms, half a control step; on the floor without restitution of the
+      tasks before it stayed there;
+    - a lost throw cannot be secured or confirmed any more (without this, a ball that came back up into the hands
+      still counted);
+    - a catch that was confirmed and then lost in the hold phase is not complete (``catch_complete``). Where a loss
+      ends the episode only later (``track_loss`` with ``mdp.ball_lost_since``), the hold time of 3 s otherwise runs
+      out before the 3 s after the loss, and the dropped ball ends the episode as caught.
+
+    False: the loss only by ``loss_height`` and ``loss_distance``, and it blocks neither the confirmation nor the
+    completion."""
+
+    loss_bounce_height: float = 0.3
+    """``floor_ends_throw``: a bounce counts as one off the floor below this height (m above the ground). A ball
+    leaving the floor at 6 m/s is 0.2 m high one control step later; the hands do not get below 0.55 m."""
+
+    loss_bounce_speed: float = 0.5
+    """``floor_ends_throw``: the ball must have fallen at least this fast (m/s) at the step before."""
+
     loss_settle_range: tuple[float, float] = (1.0, 3.0)
     """``rethrow_after_loss``: time (s) the lost ball stays where it lies before the next throw is armed."""
 
@@ -1462,7 +1515,8 @@ class BallCommandCfg(CommandTermCfg):
     unreachable_not_in_play: bool = False
     """An unreachable throw is no throw to catch (Unified 7): it cannot be confirmed or held, the approach rewards
     are zero for it (``not_in_play``), and the terminations and curricula that read ``not_in_play`` do not count its
-    loss as a failure. So nothing pays for going after it, and letting it go costs nothing."""
+    loss as a failure. So nothing pays for going after it, and letting it go costs nothing. Such a throw is launched
+    without ``velocity_noise``, so that it passes where its kind puts it."""
 
     windup_paths: list | None = None
     """The thrower's wind-up before a throw whose ball is reported already in the hand (``show_parked_ball_prob``):

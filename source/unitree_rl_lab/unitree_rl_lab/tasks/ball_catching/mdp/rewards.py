@@ -37,7 +37,8 @@ def _bound_bodies(
     """Which tracked bodies are tied to the reference right now, per env (n, B); None: all of them, always.
 
     The bodies of ``free_body_names`` (the arms) are tied only once a measurement of this throw's flying ball has
-    reached the robot (``BallCommand.steps_since_seen_flying``), with ``grace_s`` for more than that long. Until then
+    reached the robot (``BallCommand.steps_since_seen_flying``), with ``grace_s`` for more than that long, and never
+    in a cycle whose reference keeps standing (``MotionCommand.stand_still``: a throw beyond reach). Until then
     the reference's arms are no target: the actor sees no reference, only the ball, and before a throw nothing tells it
     where the reference holds its arms, so it picks a ready pose of its own (K2 of the Unified-7 plan: the sixth run
     waited with raised forearms and lost 18 % of the deterministic evaluation's episodes to the wrist termination
@@ -46,6 +47,9 @@ def _bound_bodies(
         return None
     ball = env.command_manager.get_term(ball_command_name)
     seen = ball.steps_since_seen_flying.float() * env.step_dt > grace_s
+    # a reference that keeps standing (a throw beyond reach) shows no catch to follow: the arms stay free, or the
+    # robot would have to drop its ready pose to the reference's hanging arms as soon as it sees a wide ball
+    seen = seen & ~command.stand_still
     free = torch.tensor([command.cfg.body_names[i] in free_body_names for i in body_indexes], device=env.device)
     return (~free).unsqueeze(0) | seen.unsqueeze(1)
 
@@ -77,13 +81,14 @@ def motion_relative_body_position_error_exp(
     body_names: list[str] | None = None,
     free_body_names: list[str] | None = None,
     ball_command_name: str = "ball_throw",
+    grace_s: float = 0.0,
 ) -> torch.Tensor:
     command: MotionCommand = env.command_manager.get_term(command_name)
     body_indexes = _get_body_indexes(command, body_names)
     error = torch.sum(
         torch.square(command.body_pos_relative_w[:, body_indexes] - command.robot_body_pos_w[:, body_indexes]), dim=-1
     )
-    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name)
+    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name, grace_s)
     return torch.exp(-_mean_over_bodies(error, bound) / std**2)
 
 
@@ -94,6 +99,7 @@ def motion_relative_body_orientation_error_exp(
     body_names: list[str] | None = None,
     free_body_names: list[str] | None = None,
     ball_command_name: str = "ball_throw",
+    grace_s: float = 0.0,
 ) -> torch.Tensor:
     command: MotionCommand = env.command_manager.get_term(command_name)
     body_indexes = _get_body_indexes(command, body_names)
@@ -101,7 +107,7 @@ def motion_relative_body_orientation_error_exp(
         quat_error_magnitude(command.body_quat_relative_w[:, body_indexes], command.robot_body_quat_w[:, body_indexes])
         ** 2
     )
-    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name)
+    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name, grace_s)
     return torch.exp(-_mean_over_bodies(error, bound) / std**2)
 
 
@@ -112,13 +118,14 @@ def motion_global_body_linear_velocity_error_exp(
     body_names: list[str] | None = None,
     free_body_names: list[str] | None = None,
     ball_command_name: str = "ball_throw",
+    grace_s: float = 0.0,
 ) -> torch.Tensor:
     command: MotionCommand = env.command_manager.get_term(command_name)
     body_indexes = _get_body_indexes(command, body_names)
     error = torch.sum(
         torch.square(command.body_lin_vel_w[:, body_indexes] - command.robot_body_lin_vel_w[:, body_indexes]), dim=-1
     )
-    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name)
+    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name, grace_s)
     return torch.exp(-_mean_over_bodies(error, bound) / std**2)
 
 
@@ -129,13 +136,14 @@ def motion_global_body_angular_velocity_error_exp(
     body_names: list[str] | None = None,
     free_body_names: list[str] | None = None,
     ball_command_name: str = "ball_throw",
+    grace_s: float = 0.0,
 ) -> torch.Tensor:
     command: MotionCommand = env.command_manager.get_term(command_name)
     body_indexes = _get_body_indexes(command, body_names)
     error = torch.sum(
         torch.square(command.body_ang_vel_w[:, body_indexes] - command.robot_body_ang_vel_w[:, body_indexes]), dim=-1
     )
-    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name)
+    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name, grace_s)
     return torch.exp(-_mean_over_bodies(error, bound) / std**2)
 
 
