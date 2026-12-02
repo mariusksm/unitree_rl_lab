@@ -38,6 +38,45 @@ class BasePPORunnerCfg(RslRlOnPolicyRunnerCfg):
     )
 
 
+@configclass
+class CappedPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
+    """PPO with the schedules of ``capped_ppo.CappedPPO`` (both off by default, which gives plain PPO)."""
+
+    class_name: str = "unitree_rl_lab.tasks.ball_catching.agents.capped_ppo:CappedPPO"
+    std_cap: list[tuple[int, float]] | None = None
+    """Upper bound of the action std as (iteration, bound) points: none before the first point, linear between two
+    points, the last bound from the last point on."""
+    entropy_schedule: list[tuple[int, float]] | None = None
+    """Entropy coefficient as (iteration, value) points, same reading; before the first point ``entropy_coef``."""
+
+
+STD_CAP = 0.6  # the sixth Unified run ended at 0.25-0.39 per joint, its wrist pitch and yaw joints at 0.57-0.60
+STD_CAP_FROM_ITERATION = 2000  # the std starts at 1.0; the sixth run's mean was down to 0.34 by then
+
+
+@configclass
+class Unified7PPORunnerCfg(BasePPORunnerCfg):
+    """The seventh Unified run (K7 of the Unified-7 plan): the PPO values of the runs before, with the action std
+    bounded at 0.6 from iteration 2000 on. The third run collapsed twice with the std at 0.8 (pitfall 29); the lower
+    entropy bonus since has kept it down, the bound makes sure of it."""
+
+    algorithm = CappedPpoAlgorithmCfg(
+        value_loss_coef=1.0,
+        use_clipped_value_loss=True,
+        clip_param=0.2,
+        entropy_coef=0.002,
+        num_learning_epochs=5,
+        num_mini_batches=4,
+        learning_rate=1.0e-3,
+        schedule="adaptive",
+        gamma=0.99,
+        lam=0.95,
+        desired_kl=0.01,
+        max_grad_norm=1.0,
+        std_cap=[(STD_CAP_FROM_ITERATION, STD_CAP)],
+    )
+
+
 # Fine-tuning from another task's checkpoint is configured on the command line, not here:
 # init_noise_std only initializes the std parameter, which --resume overwrites with the
 # checkpoint's value. Use: --resume --resume_experiment <exp> --load_run <run> --finetune [--finetune_std 0.2]
