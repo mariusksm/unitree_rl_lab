@@ -72,6 +72,12 @@ G1_JOINT_NAMES = [
     "right_wrist_pitch_joint", "left_wrist_yaw_joint", "right_wrist_yaw_joint",
 ]
 G1_HAND_BODY_INDEXES = [28, 29]  # left_wrist_yaw_link, right_wrist_yaw_link
+# Body order of the clips: the asset's articulation order, i.e. the root followed by the child link of each joint in
+# joint order (PhysX numbers the inbound joint of link k as joint k - 1). Consistent with the hands at 28/29 and the
+# elbows at 22/23 (G1_ARM_POINTS); scripts/mimic/check_mirror.py checks it by forward kinematics against a G1 MJCF.
+G1_BODY_NAMES = ["pelvis"] + [
+    "torso_link" if j == "waist_pitch_joint" else j.removesuffix("_joint") + "_link" for j in G1_JOINT_NAMES
+]
 
 # ── Where the ball is held (since 2026-11-01) ─────────────────────────────────────────────────────────────────────
 # The hold point is the palm midpoint of the reference (rubber_hand.PALM_POINTS of both hands) plus this much upward:
@@ -183,6 +189,100 @@ def hold_point_b(
     point = palm_midpoint(clip, frame, hand_body_indexes) + np.array([0.0, 0.0, above])
     pelvis = clip["body_pos_w"][frame, 0]
     return [float(x) for x in _rot_z(point - pelvis, -_yaw_wxyz(clip["body_quat_w"][frame, 0]))]
+
+
+# ── Left-right mirrored clips (Unified 7) ─────────────────────────────────────────────────────────────────────────────
+# While waiting the robot turned 6-11 deg to the left, and the clips' hold point sits 3.4 cm left of the pelvis on
+# average: the data has a side. Every clip can additionally be used mirrored (MotionCommandCfg.motion_mirrored,
+# catch_data(mirrored=...)), mirrored in memory when it is loaded; nothing is written to the dataset.
+#
+# Mirror plane: the vertical plane x = 0 of the clip frame (x -> -x). The clips face -y (pelvis yaw -88 to -99 deg,
+# pelvis at x 0.08-0.36 m, y 1.8-2.0 m), so this plane runs along the person's facing direction: a mirrored clip keeps
+# its heading (yaw psi -> 180 deg - psi, e.g. -93 -> -87 deg) and lands 0.2-0.7 m from the original. Mirroring y -> -y
+# is kinematically as valid but turns the clip by about 180 deg and moves it by 3.8 m (a camera set up for the
+# original clips would then see the robot's back). Any vertical plane gives the same motion up to a yaw rotation.
+#
+# Reflection M_w (world axis MIRROR_AXIS negated) of a body with orientation R: the mirrored body is the partner link
+# (left <-> right) with orientation M_w R M_b, where M_b negates the link's own lateral axis y. This is not the
+# conjugation M_w R M_w: that holds only when the mirror plane is the body's own sagittal plane, which for our clips
+# (facing -y, plane x = 0) it is not. The left and right link frames of the G1 are mirror images in y (all links aligned
+# with the pelvis at zero angles, the hip-roll and knee offsets are pitch rotations, joint axes along x, y or z), so a
+# joint rotation by q about its axis u becomes a rotation by -q about M_b u on the partner joint: roll (x) and yaw (z)
+# joints change sign, pitch (y) joints keep it. Knee and elbow are pitch joints (axis y in the asset). Angular
+# velocities are pseudovectors: w -> det(M_w) M_w w = -M_w w.
+MIRROR_AXIS = 0
+
+
+def _mirror_name(name: str) -> str:
+    return name.replace("left_", "#").replace("right_", "left_").replace("#", "right_")
+
+
+G1_JOINT_MIRROR_INDEX = [G1_JOINT_NAMES.index(_mirror_name(n)) for n in G1_JOINT_NAMES]
+"""Per joint (Isaac order) the index of its mirror partner (left <-> right, waist joints their own)."""
+G1_JOINT_MIRROR_SIGN = [-1.0 if ("_roll_" in n or "_yaw_" in n) else 1.0 for n in G1_JOINT_NAMES]
+"""Per joint the sign its angle gets in the mirrored clip: -1 for roll and yaw joints, +1 for pitch, knee and elbow."""
+G1_BODY_MIRROR_INDEX = [G1_BODY_NAMES.index(_mirror_name(n)) for n in G1_BODY_NAMES]
+"""Per body (Isaac order) the index of its mirror partner."""
+# a joint whose axis the name does not give must be one whose axis is known (pitch, y): a new joint has to be added here
+assert {n for n in G1_JOINT_NAMES if not any(a in n for a in ("_roll_", "_pitch_", "_yaw_"))} == {
+    "left_knee_joint", "right_knee_joint", "left_elbow_joint", "right_elbow_joint"
+}
+
+# quaternion (w, x, y, z) of M_w M_b, a rotation: the identity for the plane y = 0, a half turn about z for x = 0
+_MIRROR_FRAME_QUAT = {0: (0.0, 0.0, 0.0, 1.0), 1: (1.0, 0.0, 0.0, 0.0)}
+
+
+def _quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    aw, ax, ay, az = a[..., 0], a[..., 1], a[..., 2], a[..., 3]
+    bw, bx, by, bz = b[..., 0], b[..., 1], b[..., 2], b[..., 3]
+    return np.stack([
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+    ], axis=-1)
+
+
+def mirror_clip(clip, axis: int = MIRROR_AXIS) -> dict[str, np.ndarray]:
+    """The clip mirrored left-right (see ``MIRROR_AXIS``): joints and bodies swapped with their partners, signs of
+    roll and yaw joints flipped, body states reflected across the vertical plane where world ``axis`` is zero.
+
+    Takes a loaded clip (``np.load`` result or dict, all 30 bodies of the asset; mirror before selecting bodies, the
+    left/right swap needs both sides) and returns a new dict with the same keys, shapes and dtypes. Only sign flips and
+    permutations, so mirroring twice gives the original exactly. Heights are untouched, so a lift (``clip_lift``) and
+    the held frames of the wait-and-hold cycle commute with it.
+    """
+    assert axis in _MIRROR_FRAME_QUAT, "the mirror plane must be vertical (axis 0 or 1)"
+    num_bodies = clip["body_pos_w"].shape[1]
+    assert num_bodies == len(G1_BODY_NAMES), f"mirroring needs all {len(G1_BODY_NAMES)} bodies, the clip has {num_bodies}"
+    joints, bodies = G1_JOINT_MIRROR_INDEX, G1_BODY_MIRROR_INDEX
+    out = {"fps": np.array(clip["fps"])}
+    for key in ("joint_pos", "joint_vel"):
+        data = clip[key]
+        out[key] = data[:, joints] * np.asarray(G1_JOINT_MIRROR_SIGN, dtype=data.dtype)
+    for key, sign in (("body_pos_w", 1.0), ("body_lin_vel_w", 1.0), ("body_ang_vel_w", -1.0)):
+        data = clip[key]
+        flip = np.full(3, sign, dtype=data.dtype)
+        flip[axis] = -sign
+        out[key] = data[:, bodies] * flip
+    quat = clip["body_quat_w"][:, bodies]
+    # M_b R M_b (reflection across the link's own x-z plane): (w, -x, y, -z); then M_w M_b R M_b
+    conj = quat * np.asarray([1.0, -1.0, 1.0, -1.0], dtype=quat.dtype)
+    out["body_quat_w"] = _quat_mul(np.asarray(_MIRROR_FRAME_QUAT[axis], dtype=quat.dtype), conj).astype(quat.dtype)
+    return out
+
+
+def mirror_catch_entry(entry: dict, axis: int = MIRROR_AXIS) -> dict:
+    """A :func:`catch_data` entry for the mirrored clip: catch point reflected in the clip frame like the clip (the
+    lift is a height and commutes), hold point negated laterally (it lives in the pelvis' yaw frame, where the
+    reflection is y -> -y whatever the world plane); catch and flight time stay."""
+    out = dict(entry)
+    if entry.get("catch_point") is not None:
+        out["catch_point"] = [float(-x) if k == axis else float(x) for k, x in enumerate(entry["catch_point"])]
+    if entry.get("hold_point") is not None:
+        x, y, z = entry["hold_point"]
+        out["hold_point"] = [float(x), float(-y), float(z)]
+    return out
 
 
 def align_recording(clip: np.lib.npyio.NpzFile, rec: np.lib.npyio.NpzFile, joint_names: Sequence[str]) -> dict | None:
@@ -379,6 +479,7 @@ def catch_data(
     aim_at_palms: float | None = None,
     hold_settle_s: float = 0.0,
     hold_above: float = HOLD_ABOVE_PALMS,
+    mirrored: Sequence[bool] | None = None,
 ) -> list[dict]:
     """What the Unified task needs per clip, from :func:`catch_infos` with the G1 asset constants.
 
@@ -393,7 +494,13 @@ def catch_data(
     in the robot's, and at the catch the clip's wrists are about 0.21 m from the recorded ball (0.13 m below it). With
     ``aim_at_palms`` (m, wins over ``aim_above_hands``) it is the clip's palm midpoint at the catch moment raised by
     that much, i.e. the hold point (since 2026-11-01: the ball arrives where it is held).
+
+    ``mirrored`` (per clip, order of ``clip_files``, as ``MotionCommandCfg.motion_mirrored``): the entry of a clip
+    that is loaded mirrored gets the mirrored catch and hold point (:func:`mirror_catch_entry`); validity, catch and
+    flight time are those of the original take. ``None``: nothing mirrored.
     """
+    if mirrored is not None:
+        assert len(mirrored) == len(clip_files), f"mirrored has {len(mirrored)} entries for {len(clip_files)} clips"
     data = []
     infos = catch_infos(
         clip_files, ball_dir, G1_JOINT_NAMES, G1_HAND_BODY_INDEXES, hold_settle_s=hold_settle_s, hold_above=hold_above
@@ -408,6 +515,8 @@ def catch_data(
                 hold_point=[float(x) for x in info["hold_point"]],
             )
         data.append(entry)
+    if mirrored is not None:
+        data = [mirror_catch_entry(d) if m else d for d, m in zip(data, mirrored)]
     return data
 
 

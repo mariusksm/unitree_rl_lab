@@ -23,6 +23,8 @@ from isaaclab.utils.math import (
     yaw_quat,
 )
 
+from ...motion_data import G1_BODY_NAMES, G1_JOINT_NAMES, mirror_clip
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
@@ -37,7 +39,8 @@ class MotionLoader:
     before the action), the clip up to ``hold_from_s[clip]`` (``None``: to its end) and that frame held for
     ``end_hold_s`` (keeping the pose). The held frames repeat positions and orientations with zero velocities.
     ``start_hold_frames`` is the length of the lead-in, the same for all clips. ``lift`` (m) is added to all body heights
-    (data that sits too low).
+    (data that sits too low). ``mirrored`` (per clip): load that clip left-right mirrored (``motion_data.mirror_clip``),
+    on all bodies before ``body_indexes`` selects the tracked ones, since the left/right swap needs both sides.
     """
 
     def __init__(
@@ -49,12 +52,18 @@ class MotionLoader:
         hold_from_s: Sequence[float | None] | None = None,
         end_hold_s: float = 0.0,
         lift: float = 0.0,
+        mirrored: Sequence[bool] | None = None,
     ):
         assert len(motion_files) > 0, "no motion files given"
+        if mirrored is None:
+            mirrored = [False] * len(motion_files)
+        assert len(mirrored) == len(motion_files), f"mirrored has {len(mirrored)} entries for {len(motion_files)} clips"
         clips = []
-        for motion_file in motion_files:
+        for motion_file, mirror in zip(motion_files, mirrored):
             assert os.path.isfile(motion_file), f"Invalid file path: {motion_file}"
-            clips.append(np.load(motion_file))
+            clip = np.load(motion_file)
+            clips.append(mirror_clip(clip) if mirror else clip)
+        self.mirrored = [bool(m) for m in mirrored]
         rates = sorted({float(np.asarray(clip["fps"]).reshape(-1)[0]) for clip in clips})
         assert len(rates) == 1, f"motion clips have different frame rates: {rates}"
         self.fps = rates[0]
@@ -117,7 +126,22 @@ class MotionCommand(CommandTerm):
             hold_from_s=self.cfg.hold_from_s,
             end_hold_s=self.cfg.end_hold_s,
             lift=self.cfg.clip_lift,
+            mirrored=self.cfg.motion_mirrored,
         )
+        if any(self.motion.mirrored):
+            # mirror_clip pairs joints and bodies by the order of motion_data's G1 constants: it must be the asset's
+            if list(self.robot.body_names) != G1_BODY_NAMES or list(self.robot.joint_names) != G1_JOINT_NAMES:
+                raise ValueError(
+                    "MotionCommand: mirrored clips need motion_data.G1_BODY_NAMES / G1_JOINT_NAMES to match the robot "
+                    "asset; update them (scripts/mimic/check_mirror.py, check_npz_fk.py)"
+                )
+        # fixed start pose of a share of the cycles (cfg.start_pose), as a joint vector
+        self._start_pose: torch.Tensor | None = None
+        if self.cfg.start_pose is not None and self.cfg.start_pose_prob > 0.0:
+            self._start_pose = torch.zeros(self.robot.num_joints, device=self.device)
+            for pattern, value in self.cfg.start_pose.items():
+                ids, _ = self.robot.find_joints(pattern)  # raises if the pattern matches no joint
+                self._start_pose[ids] = value
         # latest start frame of a cycle per clip (frames of the extended cycle); later starts are drawn again
         latest = self.motion.time_step_total - 1
         if self.cfg.latest_start_s is not None:
@@ -379,6 +403,20 @@ class MotionCommand(CommandTerm):
         joint_pos[env_ids] = torch.clip(
             joint_pos[env_ids], soft_joint_pos_limits[:, :, 0], soft_joint_pos_limits[:, :, 1]
         )
+        if self._start_pose is not None:
+            # a share of the cycles starts in the fixed pose instead of the reference's: standing upright at the
+            # reference's place and heading, joints at rest (drawn last, so the stream of the other draws stays)
+            ids = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
+            fixed = ids[torch.rand(len(ids), device=self.device) < self.cfg.start_pose_prob]
+            if len(fixed) > 0:
+                noise = self.cfg.start_pose_noise
+                pose = self._start_pose + sample_uniform(-noise, noise, (len(fixed), self.robot.num_joints), self.device)
+                limits = self.robot.data.soft_joint_pos_limits[fixed]
+                joint_pos[fixed] = torch.clip(pose, limits[:, :, 0], limits[:, :, 1])
+                joint_vel[fixed] = 0.0
+                root_ori[fixed] = yaw_quat(root_ori[fixed])
+                if self.cfg.start_pose_root_height is not None:
+                    root_pos[fixed, 2] = self._env.scene.env_origins[fixed, 2] + self.cfg.start_pose_root_height
         self.robot.write_joint_state_to_sim(joint_pos[env_ids], joint_vel[env_ids], env_ids=env_ids)
         self.robot.write_root_state_to_sim(
             torch.cat([root_pos[env_ids], root_ori[env_ids], root_lin_vel[env_ids], root_ang_vel[env_ids]], dim=-1),
@@ -472,6 +510,11 @@ class MotionCommandCfg(CommandTermCfg):
     """Height (m) added to the clips' body positions when they are loaded, for data that sits too low (currently
     ``motion_data.TEMP_CLIP_LIFT``). Data that needs a lift also needs it for anything placed in its frame, e.g. the
     recorded catch points (``motion_data.catch_data(lift=...)``)."""
+    motion_mirrored: list[bool] | None = None
+    """Per clip (order of ``motion_files``): load it left-right mirrored (``motion_data.mirror_clip``, in memory).
+    A file may appear twice, once plain and once mirrored. ``None``: nothing mirrored. Every other per-clip list
+    (``hold_from_s``, ``latest_start_s``, ``SyncedBallCommandCfg.catch_data`` with ``catch_data(mirrored=...)``) then
+    needs the entries of the mirrored clips as well."""
     anchor_body_name: str = MISSING
     body_names: list[str] = MISSING
 
@@ -497,6 +540,20 @@ class MotionCommandCfg(CommandTermCfg):
     """Per clip (order of ``motion_files``): latest time (s) into the clip at which a cycle may start; later starts are
     drawn again, uniformly before it. ``None`` (or a ``None`` entry): anywhere. Unified: shortly before the launch, so
     that every cycle gets its ball."""
+
+    # ── fixed start pose (K8 of the Unified-7 plan; off by default) ──
+    start_pose: dict[str, float] | None = None
+    """Joint pose (joint-name regex -> rad, every other joint 0) in which a share of the cycles starts instead of the
+    reference's pose of the start frame: the FixStand pose in which the deploy FSM hands the robot to the policy
+    (``DEPLOY_STAND_POSE`` of the Advanced config). The robot then stands upright at the reference's place and
+    heading with zero joint velocities and has to get into the reference's pose by itself. Cycles start before the
+    launch, where the reference stands and waits, so the two poses are close."""
+    start_pose_prob: float = 0.0
+    """Share of the cycles (resets and clip ends) that start in ``start_pose``."""
+    start_pose_noise: float = 0.05
+    """Uniform noise (± rad per joint) on ``start_pose``: the hand-over is not exact (as ``START_POSE_NOISE``)."""
+    start_pose_root_height: float | None = None
+    """Pelvis height (m above the ground) of a start in ``start_pose``; None: the reference's of the start frame."""
 
     adaptive_kernel_size: int = 1
     adaptive_lambda: float = 0.8
