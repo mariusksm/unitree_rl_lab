@@ -57,6 +57,67 @@ def closest_catchable_approach(
     return closest
 
 
+def drag_intercept(
+    pos_b: torch.Tensor,
+    vel_b: torch.Tensor,
+    drag_per_mass: torch.Tensor | float,
+    catch_height: float,
+    max_time: float,
+    nodes: int = 24,
+    passes: int = 3,
+    iterations: int = 2,
+    tolerance: float = 0.05,
+) -> torch.Tensor:
+    """Where and when a ball comes down through the plane ``catch_height`` above the root, under gravity and quadratic
+    air drag (acceleration -drag_per_mass |v| v), from its position relative to the root and its velocity (n, 3; yaw
+    frame, gravity along -z). Returns (n, 3): [x, y, time to go]; zeros where the ball does not come down through the
+    plane (observation contract 2, spec Section 6.1; ``sim2sim/ball.py`` has the numpy twin).
+
+    The crossing time starts at the drag-free one and takes ``iterations`` Newton steps on the height with drag. The
+    drag enters as in :meth:`BallCommand._drag_displacement`: its displacement D(t) = ∫0^t (t - s) a(s) ds by the
+    trapezoid rule on ``nodes`` intervals, the velocity along the path refined by ``passes`` Picard passes. Against a
+    fine Runge-Kutta integration the crossing point is off by less than 3 mm for the throws of the tasks (the drag-free
+    crossing by 3 cm in the median and up to 0.66 m), and by less than 1 cm for lobs up to 7 m high.
+
+    No crossing: the drag-free path never reaches the plane, or the height after the last Newton step is more than
+    ``tolerance`` off it (a path that drag keeps just below the plane). The time is clamped to ``max_time``; a ball
+    still above the plane then is reported where it is at ``max_time``.
+    """
+    z0, vz0 = pos_b[:, 2], vel_b[:, 2]
+    disc = vz0 * vz0 + 2.0 * GRAVITY * (z0 - catch_height)
+    t = ((vz0 + torch.sqrt(torch.clamp(disc, min=0.0))) / GRAVITY).clamp(0.0, max_time)
+    if not isinstance(drag_per_mass, torch.Tensor):
+        drag_per_mass = torch.full_like(z0, float(drag_per_mass))
+    c = drag_per_mass.view(-1, 1, 1)
+    gravity = torch.tensor([0.0, 0.0, -GRAVITY], device=pos_b.device)
+    fractions = torch.linspace(0.0, 1.0, nodes + 1, device=pos_b.device)
+
+    def flight(time: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Displacement caused by the drag after ``time`` and the velocity then."""
+        times = time.unsqueeze(1) * fractions  # (n, K+1)
+        half_dt = (0.5 * time / nodes).view(-1, 1, 1)
+        vel_free = vel_b.unsqueeze(1) + gravity * times.unsqueeze(-1)  # (n, K+1, 3)
+        vel = vel_free
+        for _ in range(passes):
+            acc = -c * torch.norm(vel, dim=-1, keepdim=True) * vel
+            dv = torch.cumsum((acc[:, 1:] + acc[:, :-1]) * half_dt, dim=1)
+            vel = vel_free + torch.cat([torch.zeros_like(dv[:, :1]), dv], dim=1)
+        acc = -c * torch.norm(vel, dim=-1, keepdim=True) * vel
+        integrand = (time.unsqueeze(1) - times).unsqueeze(-1) * acc
+        return ((integrand[:, 1:] + integrand[:, :-1]) * half_dt).sum(dim=1), vel[:, -1]
+
+    for _ in range(iterations):
+        drag, vel_end = flight(t)
+        height = z0 + vz0 * t - 0.5 * GRAVITY * t * t + drag[:, 2]
+        # Newton on the descending branch; near the apex the vertical speed is no usable slope
+        t = (t + (height - catch_height) / torch.clamp(-vel_end[:, 2], min=0.5)).clamp(0.0, max_time)
+    drag, _ = flight(t)
+    height = z0 + vz0 * t - 0.5 * GRAVITY * t * t + drag[:, 2]
+    crossing = (disc > 0.0) & (((height - catch_height).abs() <= tolerance) | (t >= max_time - 1e-6))
+    point = pos_b[:, :2] + vel_b[:, :2] * t.unsqueeze(1) + drag[:, :2]
+    return torch.cat([point, t.unsqueeze(1)], dim=1) * crossing.unsqueeze(1).float()
+
+
 class BallCommand(CommandTerm):
     """Single-throw ball command: an underhand lob into a two-arm catch in front of the belly.
 
@@ -110,6 +171,14 @@ class BallCommand(CommandTerm):
     from its first measurement to pass beyond reach is never reported (``gate_max_deviation``, decided once per throw).
     With ``show_parked_ball_prob`` the ball is also reported before the launch, held by the thrower, in a share of the
     throws: VICON sees it there, too.
+
+    Observation contract 2 (``flight_flag``; spec Section 6.1): the pipeline also judges whether the ball is in free
+    flight right now (``ball_in_flight``, travelling with the measurement: late by the detection delay at the release,
+    true again between the bounces of a ball on the floor, wrong in a share of the throws), and the interception point
+    is predicted with air drag and only for a ball flagged as flying (:meth:`intercepts`). Further switches of the
+    perception: the velocity formed as the difference of two position measurements (``obs_vel_fd_dt``, as Phillip's
+    bridge forms it) and a ball that stays hidden for the rest of the throw once it was in the catch box
+    (``hide_after_catch_zone``, as his deploy term hides it).
     """
 
     cfg: BallCommandCfg
@@ -274,6 +343,29 @@ class BallCommand(CommandTerm):
         """Ball velocity in the yaw frame as the robot perceives it (zero if not visible)."""
         self.ball_visible = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         """The robot has a ball estimate (fresh measurement or ballistic coasting)."""
+        self.steps_since_seen_flying = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        """Control steps since the first measurement of this throw's flying ball reached the robot (1 on that step, 0
+        before): from then on the robot can know that a throw is under way. The parked ball of
+        ``show_parked_ball_prob`` does not count."""
+        self.steps_since_palm_contact = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        """Control steps since the launched ball first touched a palm in this throw (1 on that step, 0 before)."""
+        # observation contract 2 (``flight_flag``): is the ball in free flight, and does the pipeline say so
+        self.airborne = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        """``flight_flag``: the launched ball touches nothing in this control step (true state; critic)."""
+        self.ball_in_flight = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        """``flight_flag``: the robot has a ball estimate and the pipeline flags it as in free flight (actor)."""
+        self._airborne_time = torch.zeros(self.num_envs, device=self.device)
+        self._contact_time = torch.zeros(self.num_envs, device=self.device)
+        self._ballistic = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        """The pipeline's judgement at the time of the measurement, before the latency and the per-throw error."""
+        self._flight_end_delay = torch.zeros(self.num_envs, device=self.device)
+        self._flag_mode = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        """Per throw: 0 the flag as modelled, 1 wrong (every reported ball counts as flying), 2 wrong (never)."""
+        self._meas_ballistic = torch.zeros(self.num_envs, buffer_len, dtype=torch.bool, device=self.device)
+        self._flag_now = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._zone_latch = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        """``hide_after_catch_zone``: the launched ball was inside the catch box during this throw."""
+        self._intercept_cache: tuple | None = None
 
         # identity quaternion (w,x,y,z) — ball orientation doesn't matter
         self._default_quat = torch.tensor([1.0, 0.0, 0.0, 0.0], device=self.device)
@@ -323,6 +415,53 @@ class BallCommand(CommandTerm):
         """The confirmed catch has lasted ``hold_after_catch_s``: the throw succeeded, shape (num_envs,)."""
         held = self.steps_since_confirm.float() * self._env.step_dt >= self.cfg.hold_after_catch_s - 1e-6
         return self.confirmed & held
+
+    @property
+    def time_to_launch(self) -> torch.Tensor:
+        """Seconds until the ball of the current throw is launched (0 once it is), shape (num_envs,)."""
+        return self.time_until_throw.clamp(min=0.0)
+
+    @property
+    def palm_forces(self) -> torch.Tensor:
+        """Force (N) between the ball and the [left, right] hand body in the last control step (the strongest over its
+        physics steps), shape (num_envs, 2); zeros without ``palm_hold``."""
+        if self._contact_magnitude is None or self._hand_columns is None:
+            return torch.zeros(self.num_envs, 2, device=self.device)
+        return self._contact_magnitude[:, self._hand_columns]
+
+    def intercepts(self, catch_height: float, max_time: float, drag_per_mass: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """Observation contract 2: where and when the ball comes down through the plane ``catch_height`` above the
+        root (:func:`drag_intercept`), each (num_envs, 3) as [x, y, time to go] in the root's yaw frame:
+
+        - as the actor gets it: from the perceived state with the nominal ``drag_per_mass`` (the pipeline knows the
+          ball, not each throw's randomized drag and mass), zeros unless the estimate is flagged as in free flight
+          (``ball_in_flight``);
+        - from the true state with this throw's drag and the ball's mass (critic), zeros unless the ball is airborne.
+
+        Both come from one batched evaluation, kept until the perception changes (the actor and the critic term ask
+        with the same arguments)."""
+        if not self.cfg.flight_flag:
+            raise ValueError("BallCommand.intercepts (observation contract 2) needs BallCommandCfg.flight_flag")
+        key = (catch_height, max_time, drag_per_mass)
+        if self._intercept_cache is None or self._intercept_cache[0] != key:
+            n = self.num_envs
+            heading = yaw_quat(self.robot.data.root_quat_w)
+            pos_b = quat_apply_inverse(heading, self.ball.data.root_pos_w - self.robot.data.root_pos_w)
+            vel_b = quat_apply_inverse(heading, self.ball.data.root_lin_vel_w)
+            # before the first launch the masses are not read yet (startup randomization, pitfall 12): nothing is
+            # airborne then either, so the value does not matter
+            mass = self._ball_mass if self._ball_mass is not None else float(self.ball.cfg.spawn.mass_props.mass)
+            drag = torch.cat([torch.full((n,), float(drag_per_mass), device=self.device), self._drag_coeff / mass])
+            both = drag_intercept(
+                torch.cat([self.perceived_pos_b, pos_b]), torch.cat([self.perceived_vel_b, vel_b]), drag,
+                catch_height, max_time,
+            )
+            self._intercept_cache = (
+                key,
+                both[:n] * self.ball_in_flight.unsqueeze(1).float(),
+                both[n:] * self.airborne.unsqueeze(1).float(),
+            )
+        return self._intercept_cache[1], self._intercept_cache[2]
 
     def _update_metrics(self):
         self.metrics["ball_height"] = self.ball.data.root_pos_w[:, 2].clone()
@@ -437,6 +576,7 @@ class BallCommand(CommandTerm):
         self.hold_quality[env_ids] = 0.0
         self.support_contact[env_ids] = False
         self.forbidden_contact[env_ids] = False
+        self.steps_since_palm_contact[env_ids] = 0
 
     def _reset_perception(self, env_ids: Sequence[int]):
         """Forget the previous throw and sample the tracker imperfections of the new one."""
@@ -448,6 +588,7 @@ class BallCommand(CommandTerm):
         self.perceived_pos_b[env_ids] = 0.0
         self.perceived_vel_b[env_ids] = 0.0
         self.ball_visible[env_ids] = False
+        self.steps_since_seen_flying[env_ids] = 0
         # the buffer is sized for the default (= largest) delay range; the curriculum only shrinks it
         self._obs_delay[env_ids] = torch.randint(
             cfg.obs_delay_steps_range[0], cfg.obs_delay_steps_range[1] + 1, (n,), device=self.device
@@ -466,6 +607,24 @@ class BallCommand(CommandTerm):
         self.ball_lost[env_ids] = False
         self.ball_gated[env_ids] = False
         self._gate_decided[env_ids] = False
+        self._zone_latch[env_ids] = False
+        self._intercept_cache = None
+        if cfg.flight_flag:
+            # drawn only with the flag on (and after everything above), so that the random stream of the other
+            # configurations stays as it was
+            self.airborne[env_ids] = False
+            self.ball_in_flight[env_ids] = False
+            self._airborne_time[env_ids] = 0.0
+            self._contact_time[env_ids] = 0.0
+            self._ballistic[env_ids] = False
+            self._meas_ballistic[env_ids] = False
+            self._flag_now[env_ids] = False
+            self._flight_end_delay[env_ids] = sample_uniform(*cfg.flight_end_delay_range, (n,), self.device)
+            self._flag_mode[env_ids] = 0
+            if cfg.flight_flag_error_prob > 0.0:
+                draw = torch.rand(n, device=self.device)
+                half = 0.5 * cfg.flight_flag_error_prob
+                self._flag_mode[env_ids] = (draw < half).long() + 2 * ((draw >= half) & (draw < 2.0 * half)).long()
 
     def _per_throw_flag(self, n: int, prob: float) -> torch.Tensor:
         """True with probability ``prob`` for each of ``n`` throws; no random draw at 0 or 1."""
@@ -757,6 +916,8 @@ class BallCommand(CommandTerm):
         elif cfg.max_torso_force is not None:
             secured &= self.torso_force <= cfg.max_torso_force  # held, not squeezed against the body
         self.secured_steps = torch.where(secured, self.secured_steps + 1, torch.zeros_like(self.secured_steps))
+        palm_now = in_flight & self.arm_contact.any(dim=-1)
+        self.steps_since_palm_contact += ((self.steps_since_palm_contact > 0) | palm_now).long()
         # confirmation once per throw; the hold phase runs on even if the secured streak breaks (a drop ends it)
         self.confirmed_now = ~self.confirmed & (self.secured_steps >= self.cfg.secure_steps)
         self.steps_since_confirm += self.confirmed.long()
@@ -806,20 +967,34 @@ class BallCommand(CommandTerm):
         burst_start = (self._dropout_left == 0) & (torch.rand(n, device=self.device) < cfg.obs_dropout_prob)
         burst_length = torch.randint(1, cfg.obs_dropout_max_steps + 1, (n,), device=self.device)
         self._dropout_left = torch.where(burst_start, burst_length, self._dropout_left)
-        occluded = (self._dropout_left > 0) | (self._hide_in_zone & self._in_zone)
+        in_zone = self._in_zone
+        if cfg.hide_after_catch_zone:
+            # once in the box, hidden for the rest of the throw (Phillip's deploy term), not only while inside
+            self._zone_latch |= self._in_zone & self.launched
+            in_zone = self._zone_latch
+        occluded = (self._dropout_left > 0) | (self._hide_in_zone & in_zone)
         self._dropout_left = (self._dropout_left - 1).clamp(min=0)
         self._meas_index = (self._meas_index + 1) % self._meas_valid.shape[1]
         self._meas_pos_b[:, self._meas_index] = pos_b
         self._meas_vel_b[:, self._meas_index] = vel_b
         self._meas_valid[:, self._meas_index] = detected & ~occluded
         self._meas_flying[:, self._meas_index] = flying
+        if cfg.flight_flag:
+            self._meas_ballistic[:, self._meas_index] = self._update_flight_flag(detected)
 
         # what reaches the robot: the measurement of ``delay`` steps ago, noisy and biased
         env_ids = torch.arange(n, device=self.device)
         read = (self._meas_index - self._obs_delay) % self._meas_valid.shape[1]
         valid = self._meas_valid[env_ids, read]
-        meas_pos = self._meas_pos_b[env_ids, read] + self._obs_bias + torch.randn(n, 3, device=self.device) * cfg.obs_pos_noise_std
-        meas_vel = self._meas_vel_b[env_ids, read] + torch.randn(n, 3, device=self.device) * cfg.obs_vel_noise_std
+        pos_noise = torch.randn(n, 3, device=self.device) * cfg.obs_pos_noise_std
+        meas_pos = self._meas_pos_b[env_ids, read] + self._obs_bias + pos_noise
+        if cfg.obs_vel_fd_dt is None:
+            meas_vel = self._meas_vel_b[env_ids, read] + torch.randn(n, 3, device=self.device) * cfg.obs_vel_noise_std
+        else:
+            # the difference of this position measurement and one obs_vel_fd_dt earlier: both carry the position
+            # noise, so the velocity noise is sqrt(2) * obs_pos_noise_std / obs_vel_fd_dt and goes with the position's
+            previous = torch.randn(n, 3, device=self.device) * cfg.obs_pos_noise_std
+            meas_vel = self._meas_vel_b[env_ids, read] + (pos_noise - previous) / cfg.obs_vel_fd_dt
 
         # catchability gate: decided once, on the first measurement of the flying ball that reaches the robot; a gated
         # throw is never reported from then on
@@ -854,6 +1029,46 @@ class BallCommand(CommandTerm):
         visible = self.ball_visible.unsqueeze(1).float()
         self.perceived_pos_b = torch.where(valid.unsqueeze(1), meas_pos, coast_pos) * visible
         self.perceived_vel_b = torch.where(valid.unsqueeze(1), meas_vel, coast_vel) * visible
+        # from the first measurement of the flying ball that arrives, the robot can know of the throw
+        seen_now = valid & self._meas_flying[env_ids, read]
+        self.steps_since_seen_flying += ((self.steps_since_seen_flying > 0) | seen_now).long()
+        if cfg.flight_flag:
+            # the flag travels with its measurement; a coasted estimate keeps the last one
+            self._flag_now = torch.where(valid, self._meas_ballistic[env_ids, read], self._flag_now)
+            self.ball_in_flight = self._flag_now & self.ball_visible
+        self._intercept_cache = None
+
+    def _update_flight_flag(self, detected: torch.Tensor) -> torch.Tensor:
+        """``flight_flag``: update ``airborne`` and return what the pipeline says about this step's measurement: is
+        the ball in free flight?
+
+        The pipeline is taken to test the last measurements for a ballistic path. Its judgement begins once the
+        launched ball has touched nothing for the detection delay of the throw (the window of the fit; at the release
+        this is when the ball is first reported, as before), and ends once the ball has been in contact for
+        ``flight_end_delay_range`` (caught, lying, rolling). A ball bouncing on the floor is therefore flagged again
+        between its bounces. In the share ``flight_flag_error_prob`` of the throws the flag is wrong for the whole
+        throw: in one half every reported ball counts as flying (also the one in the thrower's hand or on the floor),
+        in the other none does.
+        """
+        cfg = self.cfg
+        step_dt = self._env.step_dt
+        launched = self.launched
+        if self.contact_sensor is not None:
+            # net contact force on the ball from everything (arms, torso, ground), strongest over the physics steps
+            data = self.contact_sensor.data
+            net = data.net_forces_w_history if data.net_forces_w_history is not None else data.net_forces_w.unsqueeze(1)
+            touching = torch.norm(net, dim=-1).amax(dim=1)[:, 0] > cfg.contact_force_threshold
+        else:
+            touching = torch.zeros_like(launched)
+        self.airborne = launched & ~touching
+        zero = torch.zeros_like(self._airborne_time)
+        self._airborne_time = torch.where(self.airborne, self._airborne_time + step_dt, zero)
+        self._contact_time = torch.where(launched & touching, self._contact_time + step_dt, zero)
+        begins = self._airborne_time >= self._detection_delay
+        ends = (self._contact_time >= self._flight_end_delay) | ~launched
+        self._ballistic = (self._ballistic | begins) & ~ends
+        flag = torch.where(self._flag_mode == 1, detected, self._ballistic)
+        return flag & (self._flag_mode != 2)
 
     def _set_debug_vis_impl(self, debug_vis: bool):
         pass
@@ -1191,3 +1406,32 @@ class BallCommandCfg(CommandTermCfg):
     gate_drag_coefficient: float = 0.375
     """Drag coefficient the gate's prediction assumes (the middle of ``drag_coefficient_range``), with the mean ball
     mass: the live pipeline knows the ball, not each throw's randomized drag and mass."""
+
+    # ── observation contract 2 (K1 of the Unified-7 plan, spec Section 6.1). All off by default: the tasks of the
+    #    first contract and their random streams stay as they were ──
+    flight_flag: bool = False
+    """Model the pipeline's judgement whether the reported ball is in free flight right now (``ball_in_flight``, see
+    ``BallCommand._update_flight_flag``), and with it ``airborne`` and :meth:`BallCommand.intercepts`. The actor terms
+    of contract 2 need it. The first contract predicts an interception for every reported ball: one in the thrower's
+    hand looks like a ball arriving in 0.2 s a few metres away, one on the floor like a ball arriving here and now,
+    and Advanced-E ran toward both and fell (pitfalls 39, 40)."""
+
+    flight_end_delay_range: tuple[float, float] = (0.02, 0.06)
+    """``flight_flag``: time (s) in contact after which the pipeline no longer takes the ball for flying, per throw
+    (its ballistic test fails after a few samples; assumed, not measured). A bounce touches the floor for one control
+    step and keeps the flag."""
+
+    flight_flag_error_prob: float = 0.0
+    """``flight_flag``: share of the throws whose flag is wrong throughout: in half of them every reported ball counts
+    as flying, in the other half none does. So the policy cannot rely on the flag alone."""
+
+    obs_vel_fd_dt: float | None = None
+    """Form the reported velocity as the difference of two position measurements this far apart (s), as Phillip's
+    bridge does with consecutive VICON samples (1/120 s): its noise is sqrt(2) · ``obs_pos_noise_std`` / dt per axis
+    (0.85 m/s for 5 mm at 120 Hz, against the 0.1 m/s of ``obs_vel_noise_std``) and goes with the noise of the reported
+    position. None: independent noise of ``obs_vel_noise_std``."""
+
+    hide_after_catch_zone: bool = False
+    """A throw hidden in the catch box (``hide_in_catch_zone_prob``) stays hidden for the rest of the throw once the
+    launched ball was inside, also after it left the box again, as Phillip's deploy term hides it. False: hidden only
+    while it is inside."""

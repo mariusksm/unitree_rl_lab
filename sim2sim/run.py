@@ -211,6 +211,7 @@ class Sim:
         self.policy = None
         self.last_action = np.zeros(len(joints))
         self.support_force, self.forbidden_force = 0.0, 0.0  # ball forces of the last control step
+        self.ball_touching = False  # the ball was in contact with anything during the last control step
         self.renderer = self.writer = self.cam = None
 
     # ── state ──
@@ -277,11 +278,14 @@ class Sim:
         m, d = self.m, self.d
         per_body: dict[int, np.ndarray] = {}
         pairs = np.stack([d.contact.geom1, d.contact.geom2], axis=1)[: d.ncon]
+        threshold = self.cmd_cfg.get("contact_force_threshold", 0.1)
         for i in np.nonzero((pairs == self.ball_geom).any(axis=1))[0]:
             body = m.geom_bodyid[pairs[i, 1] if pairs[i, 0] == self.ball_geom else pairs[i, 0]]
+            f = np.zeros(6)
+            mujoco.mj_contactForce(m, d, i, f)
+            # contact with anything, the floor included (flight flag of observation contract 2)
+            self.ball_touching = self.ball_touching or float(np.linalg.norm(f[:3])) > threshold
             if body in self.arm_side or body == self.torso or body in self.forbidden:
-                f = np.zeros(6)
-                mujoco.mj_contactForce(m, d, i, f)
                 per_body[body] = per_body.get(body, 0.0) + d.contact.frame[i].reshape(3, 3).T @ f[:3]
         arm, hand, torso_force, support, forbidden = np.zeros(2), np.zeros(2), 0.0, 0.0, 0.0
         for body, force in per_body.items():
@@ -315,6 +319,7 @@ class Sim:
         clamped = int(np.sum((target < self.lower) | (target > self.upper)))
         self.d.ctrl[self.acts] = np.clip(target, self.lower, self.upper)
         arm_force, hand_force, torso_force, support_force, forbidden_force = np.zeros(2), np.zeros(2), 0.0, 0.0, 0.0
+        self.ball_touching = False  # set by ball_contacts() in any of the physics steps
         for _ in range(DECIMATION):
             mujoco.mj_step(self.m, self.d)
             arm, hand, tf, support, forbidden = self.ball_contacts()
@@ -353,7 +358,8 @@ EASY = {  # easy stage of the ball_throws curriculum (Unified, former Phase 2)
     "target_height_range": (0.85, 0.95), "apex_height_range": (1.85, 1.95), "velocity_noise": 0.0, "secure_steps": 25,
     "obs_delay_steps_range": (1, 1), "obs_dropout_prob": 0.0, "hide_in_catch_zone_prob": 0.0,
 }
-NO_BALL = {"ball_state": np.zeros(6), "ball_visible": np.zeros(1), "ball_intercept": np.zeros(3)}
+NO_BALL = {"ball_state": np.zeros(6), "ball_visible": np.zeros(1), "ball_intercept": np.zeros(3),
+           "ball_in_flight": np.zeros(1), "ball_meas_age": np.zeros(1)}  # the last two: observation contract 2
 
 
 def drop_test(sim: Sim):
@@ -413,7 +419,10 @@ def throws(sim: Sim):
         cfg["gate_max_deviation"] = args.gate_deviation
         drag = cfg.get("gate_drag_coefficient") or float(np.mean(cfg["drag_coefficient_range"]))
         cfg["gate_drag_per_mass"] = 0.5 * cfg["air_density"] * drag * np.pi * sim.ball["radius"] ** 2 / sim.ball["mass"]
-    perception, catch = Perception(sim.cmd_cfg, STEP_DT, rng), CatchState(sim.cmd_cfg, STEP_DT)
+    # observation contract 2: the parameters of the actor's intercept term (drag, catch height) are in deploy.yaml
+    intercept = sim.deploy["observations"].get("ball_intercept", {}).get("params")
+    perception = Perception(sim.cmd_cfg, STEP_DT, rng, intercept=intercept)
+    catch = CatchState(sim.cmd_cfg, STEP_DT)
     wait = tuple(float(x) for x in args.wait.split(","))
     area = np.pi * sim.ball["radius"] ** 2
     outcomes, confirm_delays, held_torso = [], [], []
@@ -489,7 +498,7 @@ def throws(sim: Sim):
             if catch.secured_steps > 0:
                 held_torso.append(torso_force)
             perception.update(in_flight, time_since_throw, ball_pos, ball_vel, d.qpos[:3], d.qpos[3:7], catch.in_zone,
-                              throw.flight_time)
+                              throw.flight_time, touching=sim.ball_touching)
             obs = sim.observation(perception.actor_terms())
             if args.debug_ball and episode == 0 and in_flight:
                 rel, tilt = np.round(ball_pos - d.qpos[:3], 2), np.degrees(sim.pelvis_tilt())

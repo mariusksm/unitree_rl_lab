@@ -38,6 +38,41 @@ def ballistic_intercept(pos_b: np.ndarray, vel_b: np.ndarray, catch_height: floa
     return np.array([pos_b[0] + vel_b[0] * t_go, pos_b[1] + vel_b[1] * t_go, t_go])
 
 
+def drag_intercept(pos_b: np.ndarray, vel_b: np.ndarray, drag_per_mass: float, catch_height: float, max_time: float,
+                   nodes: int = 24, passes: int = 3, iterations: int = 2, tolerance: float = 0.05) -> np.ndarray:
+    """Where and when the ball comes down through the plane ``catch_height`` above the root under gravity and
+    quadratic air drag: [x, y, time to go], zeros if it does not. Same as ``ball_command.drag_intercept`` (observation
+    contract 2): Newton steps on the crossing time from the drag-free one, the drag as the trapezoid integral of
+    (t - s) a(s) over ``nodes`` intervals with the velocity refined by ``passes`` Picard passes."""
+    pos_b, vel_b = np.asarray(pos_b, dtype=float), np.asarray(vel_b, dtype=float)
+    disc = vel_b[2] ** 2 + 2.0 * 9.81 * (pos_b[2] - catch_height)
+    t = float(np.clip((vel_b[2] + np.sqrt(max(disc, 0.0))) / 9.81, 0.0, max_time))
+    fractions = np.linspace(0.0, 1.0, nodes + 1)
+
+    def flight(time: float) -> tuple[np.ndarray, np.ndarray]:
+        times = time * fractions
+        half_dt = 0.5 * time / nodes
+        vel_free = vel_b + GRAVITY * times[:, None]
+        vel = vel_free
+        for _ in range(passes):
+            acc = -drag_per_mass * np.linalg.norm(vel, axis=1, keepdims=True) * vel
+            dv = np.cumsum((acc[1:] + acc[:-1]) * half_dt, axis=0)
+            vel = vel_free + np.vstack([np.zeros(3), dv])
+        acc = -drag_per_mass * np.linalg.norm(vel, axis=1, keepdims=True) * vel
+        integrand = (time - times)[:, None] * acc
+        return ((integrand[1:] + integrand[:-1]) * half_dt).sum(axis=0), vel[-1]
+
+    for _ in range(iterations):
+        drag, vel_end = flight(t)
+        height = pos_b[2] + vel_b[2] * t - 0.5 * 9.81 * t * t + drag[2]
+        t = float(np.clip(t + (height - catch_height) / max(-vel_end[2], 0.5), 0.0, max_time))
+    drag, _ = flight(t)
+    height = pos_b[2] + vel_b[2] * t - 0.5 * 9.81 * t * t + drag[2]
+    if not (disc > 0.0 and (abs(height - catch_height) <= tolerance or t >= max_time - 1e-6)):
+        return np.zeros(3)
+    return np.array([pos_b[0] + vel_b[0] * t + drag[0], pos_b[1] + vel_b[1] * t + drag[1], t])
+
+
 def closest_catchable_approach(pos_b: np.ndarray, vel_b: np.ndarray, center, height_range, drag_per_mass: float,
                                 step: float = 0.01, horizon: float = 2.0) -> float:
     """How close (m, horizontal) the ball comes to ``center`` while within ``height_range`` (m above the root),
@@ -54,10 +89,20 @@ def closest_catchable_approach(pos_b: np.ndarray, vel_b: np.ndarray, center, hei
 
 
 class Perception:
-    """Perceived ball of one robot; ``reset()`` at every new throw, ``update()`` every control step."""
+    """Perceived ball of one robot; ``reset()`` at every new throw, ``update()`` every control step.
 
-    def __init__(self, cfg: dict, step_dt: float, rng: np.random.Generator, catch_height: float = 0.15):
+    With ``flight_flag`` in ``cfg`` (observation contract 2) it also models the pipeline's judgement whether the ball
+    is in free flight and returns the actor terms of that contract; ``intercept`` then holds the parameters of the
+    actor's ``ball_intercept`` term (``catch_height``, ``max_time``, ``drag_per_mass``; ``params`` in the run's
+    ``deploy.yaml``)."""
+
+    def __init__(self, cfg: dict, step_dt: float, rng: np.random.Generator, catch_height: float = 0.15,
+                 intercept: dict | None = None):
         self.cfg, self.step_dt, self.rng, self.catch_height = cfg, step_dt, rng, catch_height
+        self.contract_2 = bool(cfg.get("flight_flag"))
+        self.intercept = intercept or {}
+        if self.contract_2 and "drag_per_mass" not in self.intercept:
+            raise ValueError("observation contract 2 needs the parameters of the ball_intercept term (drag_per_mass)")
         self.zone_lo = np.array([cfg["catch_zone_x"][0], cfg["catch_zone_y"][0], cfg["catch_zone_z"][0]])
         self.zone_hi = np.array([cfg["catch_zone_x"][1], cfg["catch_zone_y"][1], cfg["catch_zone_z"][1]])
         n = int(cfg["obs_delay_steps_range"][1]) + 1  # ring buffer sized for the largest delay
@@ -91,6 +136,19 @@ class Perception:
             self.sway_amp = self.rng.uniform(0.0, cfg.get("parked_ball_sway", 0.08), 3)
             self.sway_omega = 2.0 * np.pi * float(self.rng.uniform(*cfg.get("parked_ball_sway_freq_range", (0.2, 1.0))))
             self.sway_phase = self.rng.uniform(0.0, 2.0 * np.pi, 3)
+        self.zone_latch = False  # hide_after_catch_zone: the launched ball was in the catch box during this throw
+        # observation contract 2 (flight_flag): the pipeline's judgement whether the ball is in free flight
+        self.airborne, self.in_flight = False, False
+        self.airborne_time = self.contact_time = 0.0
+        self.ballistic, self.flag_now = False, False
+        self.meas_ballistic = np.zeros(len(self.meas_valid), dtype=bool)
+        self.flag_mode = 0  # 1: every reported ball counts as flying, 2: none does (flight_flag_error_prob)
+        if self.contract_2:
+            self.flight_end_delay = float(self.rng.uniform(*cfg.get("flight_end_delay_range", (0.02, 0.06))))
+            error_prob = cfg.get("flight_flag_error_prob", 0.0)
+            if error_prob > 0.0:
+                draw = self.rng.random()
+                self.flag_mode = 1 if draw < 0.5 * error_prob else 2 if draw < error_prob else 0
 
     def _flag(self, prob: float) -> bool:
         return True if prob >= 1.0 else False if prob <= 0.0 else bool(self.rng.random() < prob)
@@ -101,7 +159,9 @@ class Perception:
         return bool(np.all((ball_b >= self.zone_lo) & (ball_b <= self.zone_hi)))
 
     def update(self, launched: bool, time_since_throw: float, ball_pos_w, ball_vel_w, root_pos_w, root_quat_w,
-               in_zone: bool | None = None, flight_time: float | None = None):
+               in_zone: bool | None = None, flight_time: float | None = None, touching: bool = False):
+        """``touching``: the ball was in contact with anything (robot, floor) during this control step; needed with
+        ``flight_flag`` (observation contract 2)."""
         cfg = self.cfg
         yaw = yaw_of(root_quat_w)
         pos_b = to_yaw_frame(np.asarray(ball_pos_w) - root_pos_w, yaw)
@@ -130,18 +190,28 @@ class Perception:
         burst_length = int(self.rng.integers(1, cfg["obs_dropout_max_steps"] + 1))
         if burst_start:
             self.dropout_left = burst_length
+        if cfg.get("hide_after_catch_zone"):  # once in the box, hidden for the rest of the throw
+            self.zone_latch = self.zone_latch or (in_zone and launched)
+            in_zone = self.zone_latch
         occluded = self.dropout_left > 0 or (self.hide_in_zone and in_zone)
         self.dropout_left = max(self.dropout_left - 1, 0)
         self.index = (self.index + 1) % len(self.meas_valid)
         self.meas_pos[self.index], self.meas_vel[self.index] = pos_b, vel_b
         self.meas_valid[self.index] = detected and not occluded
         self.meas_flying[self.index] = flying
+        if self.contract_2:
+            self.meas_ballistic[self.index] = self._flight_flag(launched, touching, detected)
 
         # what reaches the robot: the measurement of ``delay`` steps ago, noisy and biased
         read = (self.index - self.delay) % len(self.meas_valid)
         valid = bool(self.meas_valid[read])
-        meas_pos = self.meas_pos[read] + self.bias + self.rng.normal(0.0, 1.0, 3) * cfg["obs_pos_noise_std"]
-        meas_vel = self.meas_vel[read] + self.rng.normal(0.0, 1.0, 3) * cfg["obs_vel_noise_std"]
+        pos_noise = self.rng.normal(0.0, 1.0, 3) * cfg["obs_pos_noise_std"]
+        meas_pos = self.meas_pos[read] + self.bias + pos_noise
+        if cfg.get("obs_vel_fd_dt") is None:
+            meas_vel = self.meas_vel[read] + self.rng.normal(0.0, 1.0, 3) * cfg["obs_vel_noise_std"]
+        else:  # the difference of two position measurements obs_vel_fd_dt apart, each with the position noise
+            previous = self.rng.normal(0.0, 1.0, 3) * cfg["obs_pos_noise_std"]
+            meas_vel = self.meas_vel[read] + (pos_noise - previous) / cfg["obs_vel_fd_dt"]
 
         # catchability gate (BallCommandCfg.gate_max_deviation): decided once, on the first measurement of the flying
         # ball that arrives; gate_drag_per_mass is set by run.py from the nominal drag coefficient, air density and ball
@@ -165,15 +235,48 @@ class Perception:
         self.visible = self.steps_since_measurement <= cfg["max_coast_steps"]
         self.pos_b = (meas_pos if valid else coast_pos) * self.visible
         self.vel_b = (meas_vel if valid else coast_vel) * self.visible
+        if self.contract_2:  # the flag travels with its measurement; a coasted estimate keeps the last one
+            if valid:
+                self.flag_now = bool(self.meas_ballistic[read])
+            self.in_flight = self.flag_now and self.visible
+
+    def _flight_flag(self, launched: bool, touching: bool, detected: bool) -> bool:
+        """What the pipeline says about this step's measurement (``BallCommand._update_flight_flag``): in free flight
+        once the launched ball has touched nothing for the detection delay, no longer once it has been in contact for
+        the end delay; wrong for the whole throw in the share ``flight_flag_error_prob``."""
+        self.airborne = launched and not touching
+        self.airborne_time = self.airborne_time + self.step_dt if self.airborne else 0.0
+        self.contact_time = self.contact_time + self.step_dt if (launched and touching) else 0.0
+        # (Isaac sums the step in float32: a delay that is an exact multiple of the step can fall on the other side)
+        begins = self.airborne_time >= self.detection_delay
+        ends = self.contact_time >= self.flight_end_delay or not launched
+        self.ballistic = (self.ballistic or begins) and not ends
+        flag = detected if self.flag_mode == 1 else self.ballistic
+        return bool(flag and self.flag_mode != 2)
 
     def actor_terms(self) -> dict[str, np.ndarray]:
-        """``ball_state``, ``ball_visible``, ``ball_intercept`` of the actor observation (zeros while not visible)."""
-        intercept = ballistic_intercept(self.pos_b, self.vel_b, self.catch_height, 3.0) * float(self.visible)
-        return {
+        """The ball terms of the actor observation (zeros while not visible): ``ball_state``, ``ball_visible`` and
+        ``ball_intercept``; with observation contract 2 the intercept with drag and only for a ball flagged as flying,
+        plus ``ball_in_flight`` and ``ball_meas_age``."""
+        terms = {
             "ball_state": np.concatenate([self.pos_b, self.vel_b]),
             "ball_visible": np.array([float(self.visible)]),
-            "ball_intercept": intercept,
         }
+        if not self.contract_2:
+            terms["ball_intercept"] = ballistic_intercept(self.pos_b, self.vel_b, self.catch_height, 3.0) * float(
+                self.visible
+            )
+            return terms
+        p = self.intercept
+        intercept = drag_intercept(
+            self.pos_b, self.vel_b, p["drag_per_mass"], p.get("catch_height", self.catch_height), p.get("max_time", 3.0)
+        )
+        limit = max(int(self.cfg["max_coast_steps"]), 1)
+        age = min(self.steps_since_measurement, limit) / limit
+        terms["ball_intercept"] = intercept * float(self.in_flight)
+        terms["ball_in_flight"] = np.array([float(self.in_flight)])
+        terms["ball_meas_age"] = np.array([age * float(self.visible)])
+        return terms
 
 
 # ── throws (port of BallCommand._sample_throw, _solve_launch_velocity, _drag_displacement) ─────────────────────────

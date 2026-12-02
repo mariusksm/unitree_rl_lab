@@ -76,6 +76,11 @@ class SyncedBallCommand(BallCommand):
     def launched(self) -> torch.Tensor:
         return self._launched
 
+    @property
+    def time_to_launch(self) -> torch.Tensor:
+        """Seconds of motion time until the launch of this cycle's throw; 0 once launched or without a throw."""
+        return ((self._launch_time - self._motion_time()) * self._armed.float()).clamp(min=0.0)
+
     def _motion_time(self) -> torch.Tensor:
         """Current time (s) into the reference motion clip, per env."""
         motion = self.motion_command

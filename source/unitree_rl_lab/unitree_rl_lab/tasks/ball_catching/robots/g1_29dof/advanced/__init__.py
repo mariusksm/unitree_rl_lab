@@ -105,3 +105,25 @@ for _stage in _V2_STAGES:
             "rsl_rl_cfg_entry_point": f"{AGENTS}:V2PPORunnerCfg",
         },
     )
+
+# ── observation contract 2 (obs2_env_cfg.py): every stage above once more as "<id>-Obs2", for actors trained on the
+#    contract (the seventh Unified run on); same runner config as the stage
+_OBS2_RUNNERS = {
+    "Advanced-A": "AdvancedPPORunnerCfg",
+    "Advanced-A2": "AdvancedA2PPORunnerCfg",
+    "Advanced-S": "AdvancedSPPORunnerCfg",
+    **{f"Advanced-{_s}": "AdvancedArmAnchorPPORunnerCfg" for _s in ("B", "C", "D", "E")},
+    **{f"V2-{_s}": "V2PPORunnerCfg" for _s in _V2_STAGES},
+}
+for _name, _runner in _OBS2_RUNNERS.items():
+    _class = _name.replace("-", "")  # Advanced-A2 -> AdvancedA2, V2-E -> V2E
+    gym.register(
+        id=f"Unitree-G1-29dof-BallCatch-{_name}-Obs2",
+        entry_point="isaaclab.envs:ManagerBasedRLEnv",
+        disable_env_checker=True,
+        kwargs={
+            "env_cfg_entry_point": f"{__name__}.obs2_env_cfg:{_class}Obs2EnvCfg",
+            "play_env_cfg_entry_point": f"{__name__}.obs2_env_cfg:{_class}PlayObs2EnvCfg",
+            "rsl_rl_cfg_entry_point": f"{AGENTS}:{_runner}",
+        },
+    )

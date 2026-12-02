@@ -212,6 +212,147 @@ def ball_perceived_intercept_b(
     return intercept * command.ball_visible.float().unsqueeze(1)
 
 
+# ── observation contract 2 (K1 of the Unified-7 plan; spec Section 6.1). The perception lives in the ball command
+#    (``BallCommandCfg.flight_flag``), these terms only read it ──
+
+
+def ball_perceived_intercept_drag_b(
+    env: ManagerBasedEnv, command_name: str = "ball_throw", catch_height: float = 0.15, max_time: float = 3.0,
+    drag_per_mass: float = 0.0355,
+) -> torch.Tensor:
+    """Actor, contract 2: where and when the perceived ball comes down through the plane ``catch_height`` above the
+    root, with the ball's nominal air drag (``drag_per_mass`` = ½ ρ c_d A / m in 1/m), and only for a ball the pipeline
+    flags as in free flight; zeros otherwise (``BallCommand.intercepts``). A ball in the thrower's hand or on the floor
+    then predicts nothing, where the first contract's term reported a ball about to arrive.
+
+    Returns (num_envs, 3): [intercept_x_b, intercept_y_b, time_to_go].
+    """
+    command = env.command_manager.get_term(command_name)
+    return command.intercepts(catch_height, max_time, drag_per_mass)[0]
+
+
+def ball_intercept_drag_b(
+    env: ManagerBasedEnv, command_name: str = "ball_throw", catch_height: float = 0.15, max_time: float = 3.0,
+    drag_per_mass: float = 0.0355,
+) -> torch.Tensor:
+    """Critic, contract 2: the same crossing from the TRUE ball state with this throw's drag and the ball's mass, zeros
+    unless the ball is airborne. ``drag_per_mass`` is the actor term's value: both terms share one evaluation.
+
+    Returns (num_envs, 3): [intercept_x_b, intercept_y_b, time_to_go].
+    """
+    command = env.command_manager.get_term(command_name)
+    return command.intercepts(catch_height, max_time, drag_per_mass)[1]
+
+
+def ball_in_flight(env: ManagerBasedEnv, command_name: str = "ball_throw") -> torch.Tensor:
+    """Actor, contract 2: 1 while the robot has a ball estimate that the pipeline flags as in free flight, else 0
+    (``BallCommand.ball_in_flight``: late at the release, set again between the bounces of a lost ball, wrong in a
+    share of the throws). Returns (num_envs, 1)."""
+    command = env.command_manager.get_term(command_name)
+    return command.ball_in_flight.float().unsqueeze(1)
+
+
+def ball_measurement_age(env: ManagerBasedEnv, command_name: str = "ball_throw") -> torch.Tensor:
+    """Actor, contract 2: control steps since the last fresh measurement reached the robot, as a share of the steps
+    the estimate is coasted (``max_coast_steps``): 0 with a fresh measurement, up to 1 while it is predicted from an
+    older one; 0 while no ball is visible. The transport latency is not part of it (the robot does not know it).
+    Returns (num_envs, 1)."""
+    command = env.command_manager.get_term(command_name)
+    limit = max(int(command.cfg.max_coast_steps), 1)
+    age = command._steps_since_measurement.clamp(max=limit).float() / limit
+    return (age * command.ball_visible.float()).unsqueeze(1)
+
+
+def ball_flight_state(env: ManagerBasedEnv, command_name: str = "ball_throw") -> torch.Tensor:
+    """Critic, contract 2: [the ball is airborne (true state), the flight flag as the actor gets it, a measurement of
+    this throw's flying ball has reached the robot]. The last one stays set for the rest of the throw, also while the
+    ball is hidden in the hands; from it on the arms are tied to the reference (Unified 7, ``apply_free_arms``).
+    Returns (num_envs, 3)."""
+    command = env.command_manager.get_term(command_name)
+    seen = command.steps_since_seen_flying > 0
+    return torch.stack([command.airborne.float(), command.ball_in_flight.float(), seen.float()], dim=-1)
+
+
+def time_to_launch(env: ManagerBasedEnv, command_name: str = "ball_throw", scale_s: float = 8.0) -> torch.Tensor:
+    """Critic, contract 2: time until the ball is launched as a share of ``scale_s``, clamped to [0, 1]; 0 once it is
+    launched or without a throw. The wait is drawn per throw and no input shows it, so the critic could only average
+    over it. Returns (num_envs, 1)."""
+    command = env.command_manager.get_term(command_name)
+    return (command.time_to_launch / scale_s).clamp(0.0, 1.0).unsqueeze(1)
+
+
+def palm_forces(
+    env: ManagerBasedEnv, command_name: str = "ball_throw", scale_n: float = 10.0, max_value: float = 3.0
+) -> torch.Tensor:
+    """Critic, contract 2: force between the ball and the [left, right] hand body in the last control step, divided
+    by ``scale_n`` and clamped to ``max_value`` (the ball weighs 1.1 N; the sixth Unified run held it with about 6 N
+    per palm). Returns (num_envs, 2)."""
+    command = env.command_manager.get_term(command_name)
+    return (command.palm_forces / scale_n).clamp(max=max_value)
+
+
+def episode_kind(env: ManagerBasedEnv, value: float = 0.0) -> torch.Tensor:
+    """Critic, contract 2: the kind of episode, 0 with a reference motion (Unified) and 1 under deployment conditions
+    (the Advanced tasks). Constant per task so far; the mixed continuation of the Unified-7 plan sets it per
+    environment, so the slot has to exist from the main run on. Returns (num_envs, 1)."""
+    return torch.full((env.num_envs, 1), float(value), device=env.device)
+
+
+PRIVILEGED_PARAMS_DIM = 12
+
+
+def _material_means(asset: Articulation, bodies: list[str]) -> torch.Tensor:
+    """Mean [static friction, dynamic friction, restitution] over the collision shapes of ``bodies``, per env (n, 3).
+    The shapes of each link are counted as Isaac Lab's ``randomize_rigid_body_material`` counts them."""
+    view = asset.root_physx_view
+    materials = view.get_material_properties()  # (n, shapes, 3)
+    counts = [asset._physics_sim_view.create_rigid_body_view(path).max_shapes for path in view.link_paths[0]]
+    starts = [sum(counts[:b]) for b in range(len(counts))]
+    ids = asset.find_bodies(bodies, preserve_order=True)[0]
+    shapes = [k for b in ids for k in range(starts[b], starts[b] + counts[b])]
+    return materials[:, shapes].mean(dim=1)
+
+
+def privileged_params(
+    env: ManagerBasedEnv,
+    command_name: str = "ball_throw",
+    hand_body_names: tuple[str, ...] = ("left_wrist_yaw_link", "right_wrist_yaw_link"),
+    foot_body_names: tuple[str, ...] = ("left_ankle_roll_link", "right_ankle_roll_link"),
+) -> torch.Tensor:
+    """Critic, contract 2: what was drawn for this robot and this throw and decides how a throw goes, none of it an
+    actor input. Centred and scaled to about [-1, 1] over the trained ranges:
+
+    0 ball restitution, 1 ball friction, 2 ball mass, 3 drag per mass of this throw, 4 restitution and 5 friction of
+    the hands (means over the shapes of both rubber hands), 6 friction of the feet, 7 latency of this throw's
+    measurements (steps), 8-11 reserved (zero). The reserve is for values a later stage randomizes (action delay,
+    gains): the mixed continuation resumes the critic, so its input cannot grow then.
+
+    The materials and masses are startup randomizations, read from PhysX. They are kept from the first control step on:
+    the observation manager calls every term once while it is set up, before the startup events have run.
+    Returns (num_envs, 12)."""
+    command = env.command_manager.get_term(command_name)
+    cache = getattr(env, "_privileged_static", None)
+    if cache is None or env.common_step_counter == 0:
+        ball_view = command.ball.root_physx_view
+        ball = ball_view.get_material_properties()[:, 0].to(env.device).float()  # (n, 3)
+        mass = ball_view.get_masses()[:, 0].to(env.device).float()
+        hands = _material_means(command.robot, list(hand_body_names)).to(env.device).float()
+        feet = _material_means(command.robot, list(foot_body_names)).to(env.device).float()
+        static = torch.zeros(env.num_envs, PRIVILEGED_PARAMS_DIM, device=env.device)
+        static[:, 0] = (ball[:, 2] - 0.6) / 0.4  # ball restitution 0.2-1.0 (Unified 7; 0.2-0.6 before)
+        static[:, 1] = (ball[:, 0] - 0.55) / 0.25  # ball friction 0.3-0.8
+        static[:, 2] = (mass - 0.112) / 0.015
+        static[:, 4] = (hands[:, 2] - 0.25) / 0.25  # the randomization draws 0-0.5 per shape
+        static[:, 5] = (hands[:, 0] - 0.95) / 0.65  # 0.3-1.6 per shape
+        static[:, 6] = (feet[:, 0] - 0.95) / 0.65
+        cache = env._privileged_static = (static, mass)
+    static, mass = cache
+    out = static.clone()
+    out[:, 3] = (command._drag_coeff / mass - 0.037) / 0.012  # 0.025-0.049 1/m over drag coefficient and mass
+    out[:, 7] = command._obs_delay.float() / max(int(command._meas_valid.shape[1]) - 1, 1)
+    return out
+
+
 def hand_pos_b(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
     """Positions of the bodies in ``asset_cfg`` relative to the robot root, in the robot's yaw frame.
 
