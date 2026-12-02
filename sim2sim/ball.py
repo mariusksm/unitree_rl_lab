@@ -103,6 +103,10 @@ class Perception:
         self.intercept = intercept or {}
         if self.contract_2 and "drag_per_mass" not in self.intercept:
             raise ValueError("observation contract 2 needs the parameters of the ball_intercept term (drag_per_mass)")
+        # the thrower's wind-up before a reported throw (BallCommandCfg.windup_paths)
+        paths = cfg.get("windup_paths")
+        self.windup = np.array([p["path"] for p in paths], dtype=float) if paths else None
+        self.windup_speed = np.array([p["release_speed"] for p in paths], dtype=float) if paths else None
         self.zone_lo = np.array([cfg["catch_zone_x"][0], cfg["catch_zone_y"][0], cfg["catch_zone_z"][0]])
         self.zone_hi = np.array([cfg["catch_zone_x"][1], cfg["catch_zone_y"][1], cfg["catch_zone_z"][1]])
         n = int(cfg["obs_delay_steps_range"][1]) + 1  # ring buffer sized for the largest delay
@@ -112,8 +116,11 @@ class Perception:
         self.last_pos, self.last_vel = np.zeros(3), np.zeros(3)
         self.reset()
 
-    def reset(self):
-        """New throw: forget the old one and sample this throw's tracker imperfections."""
+    def reset(self, throw=None, windup=None):
+        """New throw: forget the old one and sample this throw's tracker imperfections. With wind-up paths
+        (``windup_paths``) either ``throw`` (release point ``release``, aim point ``target``, ``flight_time``) gives
+        the direction and speed the drawn path is fitted to, or ``windup`` gives (path index, scale, horizontal
+        direction) as Isaac drew them (replay of a recording)."""
         cfg = self.cfg
         self.meas_valid[:] = False
         self.meas_flying[:] = False
@@ -136,6 +143,17 @@ class Perception:
             self.sway_amp = self.rng.uniform(0.0, cfg.get("parked_ball_sway", 0.08), 3)
             self.sway_omega = 2.0 * np.pi * float(self.rng.uniform(*cfg.get("parked_ball_sway_freq_range", (0.2, 1.0))))
             self.sway_phase = self.rng.uniform(0.0, 2.0 * np.pi, 3)
+        self.windup_index, self.windup_scale, self.windup_dir = 0, 1.0, np.array([1.0, 0.0])
+        if self.show_parked and self.windup is not None:
+            if windup is not None:
+                self.windup_index, self.windup_scale = int(windup[0]), float(windup[1])
+                self.windup_dir = np.asarray(windup[2], dtype=float)
+            elif throw is not None:
+                self.windup_index = int(self.rng.integers(0, len(self.windup)))
+                delta, time = np.asarray(throw.target) - np.asarray(throw.release), throw.flight_time
+                speed = np.linalg.norm((delta - 0.5 * GRAVITY * time**2) / time)
+                self.windup_scale = float(np.clip(speed / self.windup_speed[self.windup_index], 0.6, 1.5))
+                self.windup_dir = delta[:2] / max(float(np.linalg.norm(delta[:2])), 1e-6)
         self.zone_latch = False  # hide_after_catch_zone: the launched ball was in the catch box during this throw
         # observation contract 2 (flight_flag): the pipeline's judgement whether the ball is in free flight
         self.airborne, self.in_flight = False, False
@@ -159,9 +177,11 @@ class Perception:
         return bool(np.all((ball_b >= self.zone_lo) & (ball_b <= self.zone_hi)))
 
     def update(self, launched: bool, time_since_throw: float, ball_pos_w, ball_vel_w, root_pos_w, root_quat_w,
-               in_zone: bool | None = None, flight_time: float | None = None, touching: bool = False):
+               in_zone: bool | None = None, flight_time: float | None = None, touching: bool = False,
+               time_to_launch: float = 0.0):
         """``touching``: the ball was in contact with anything (robot, floor) during this control step; needed with
-        ``flight_flag`` (observation contract 2)."""
+        ``flight_flag`` (observation contract 2). ``time_to_launch``: seconds until the launch (0 once launched), for
+        the wind-up of a ball reported before the throw."""
         cfg = self.cfg
         yaw = yaw_of(root_quat_w)
         pos_b = to_yaw_frame(np.asarray(ball_pos_w) - root_pos_w, yaw)
@@ -183,9 +203,15 @@ class Perception:
         if self.show_parked and not launched:  # the ball before the throw, held and swaying (show_parked_ball_prob)
             self.sway_t += self.step_dt
             angle = self.sway_omega * self.sway_t + self.sway_phase
-            pos_b = pos_b + self.sway_amp * np.sin(angle)
-            vel_b = vel_b + self.sway_amp * self.sway_omega * np.cos(angle)
+            offset, offset_vel = self.sway_amp * np.sin(angle), self.sway_amp * self.sway_omega * np.cos(angle)
+            if self.windup is not None:
+                windup, windup_vel = self._windup_offset(time_to_launch, yaw)
+                offset, offset_vel = offset + windup, offset_vel + windup_vel
+            pos_b = pos_b + offset
+            vel_b = vel_b + offset_vel
             detected = True
+        if cfg.get("report_through_release") and self.show_parked and launched and not self.lost:
+            detected = True  # a ball tracked in the hand stays tracked through the release
         burst_start = self.dropout_left == 0 and self.rng.random() < cfg["obs_dropout_prob"]
         burst_length = int(self.rng.integers(1, cfg["obs_dropout_max_steps"] + 1))
         if burst_start:
@@ -239,6 +265,26 @@ class Perception:
             if valid:
                 self.flag_now = bool(self.meas_ballistic[read])
             self.in_flight = self.flag_now and self.visible
+
+    def _windup_offset(self, time_to_launch: float, yaw: float) -> tuple[np.ndarray, np.ndarray]:
+        """Where the thrower's hand holds the ball relative to the release point and how fast it moves, in the root's
+        yaw frame (``BallCommand._windup_offset``): the throw's wind-up path at the control steps left until the
+        launch."""
+        path = self.windup[self.windup_index] * self.windup_scale
+        last = len(path) - 1
+        # control steps until the launch step (the tolerance keeps float noise at whole steps from adding one)
+        steps_left = int(np.ceil(time_to_launch / self.step_dt - 1e-4))
+        frame = int(np.clip(last - steps_left, 0, last))
+        point, before = path[frame], path[max(frame - 1, 0)]
+        velocity = (point - before) / self.step_dt
+        along = self.windup_dir
+        left = np.array([-along[1], along[0]])
+
+        def to_frame(local: np.ndarray) -> np.ndarray:
+            world = np.array([*(local[0] * along + local[1] * left), local[2]])
+            return to_yaw_frame(world, yaw)
+
+        return to_frame(point), to_frame(velocity)
 
     def _flight_flag(self, launched: bool, touching: bool, detected: bool) -> bool:
         """What the pipeline says about this step's measurement (``BallCommand._update_flight_flag``): in free flight

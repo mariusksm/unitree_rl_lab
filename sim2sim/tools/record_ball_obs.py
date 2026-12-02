@@ -26,6 +26,9 @@ parser.add_argument("--steps", type=int, default=1000)
 parser.add_argument("--random", action="store_true", help="Keep the random VICON model (statistics only).")
 parser.add_argument("--wide_zone", action="store_true", help="Larger catch box: the ball is hidden earlier in flight.")
 parser.add_argument("--task", type=str, default="Unitree-G1-29dof-BallCatch-Advanced-A")
+parser.add_argument("--windup", action="store_true",
+                    help="Report the ball before every throw, with the thrower's recorded wind-up and no gap at the "
+                         "release (BallCommandCfg.windup_paths, report_through_release).")
 parser.add_argument("--out", type=str, required=True)
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -52,12 +55,14 @@ DETERMINISTIC = {
     # observation contract 2 (without effect in the first contract)
     "flight_end_delay_range": (0.05, 0.05),  # not a multiple of the step either
     "flight_flag_error_prob": 0.0,
+    "parked_ball_sway": 0.0,  # the sway of a reported parked ball is drawn per throw
 }
 PERCEPTION_KEYS = (
     "obs_delay_steps_range", "detection_delay_range", "obs_pos_noise_std", "obs_vel_noise_std", "obs_pos_bias",
     "obs_dropout_prob", "obs_dropout_max_steps", "hide_in_catch_zone_prob", "max_coast_steps",
     "catch_zone_x", "catch_zone_y", "catch_zone_z",
     "flight_flag", "flight_end_delay_range", "flight_flag_error_prob", "obs_vel_fd_dt", "hide_after_catch_zone",
+    "show_parked_ball_prob", "parked_ball_sway", "parked_ball_sway_freq_range", "windup_paths", "report_through_release",
 )
 
 
@@ -74,6 +79,12 @@ def main():
             setattr(cmd, key, value)
     if args_cli.wide_zone:  # more coasting and losing in the deterministic test
         cmd.catch_zone_x, cmd.catch_zone_y, cmd.catch_zone_z = (0.0, 1.5), (-0.8, 0.8), (-0.3, 1.2)
+    if args_cli.windup:
+        from unitree_rl_lab.tasks.ball_catching import motion_data
+
+        clips, ball_dir, _ = motion_data.find_motion_data()
+        cmd.windup_paths = motion_data.windup_paths([f for f in (motion_data.ball_file_for(c, ball_dir) for c in clips) if f])
+        cmd.show_parked_ball_prob, cmd.report_through_release = 1.0, True
     if cmd.flight_flag:
         # contract 2: neither the lost ball nor the fall of the robot (it gets zero actions) ends the episode, so that
         # the ball lands, rolls and lies for a few seconds and the flight flag ends; several throws per robot
@@ -98,7 +109,8 @@ def main():
 
     zero = torch.zeros(ue.num_envs, ue.action_manager.total_action_dim, device=ue.device)
     rec = {k: [] for k in ("reset", "root_pos", "root_quat", "ball_pos", "ball_vel", "launched", "time_since_throw",
-                           "in_zone", "obs_delay", "airborne", *ball_terms)}
+                           "in_zone", "obs_delay", "airborne", "time_to_launch", "windup_index", "windup_scale",
+                           "windup_dir", *ball_terms)}
     for _ in range(args_cli.steps):
         obs, _, terminated, truncated, _ = env.step(zero)
         policy = obs["policy"].cpu().numpy()
@@ -112,6 +124,10 @@ def main():
         rec["in_zone"].append(command._in_zone.cpu().numpy())
         rec["obs_delay"].append(command._obs_delay.cpu().numpy())
         rec["airborne"].append(command.airborne.cpu().numpy())  # contract 2: launched and touching nothing
+        rec["time_to_launch"].append(command.time_to_launch.cpu().numpy())
+        rec["windup_index"].append(command._windup_index.cpu().numpy())  # what each throw drew for its wind-up
+        rec["windup_scale"].append(command._windup_scale.cpu().numpy())
+        rec["windup_dir"].append(command._windup_dir.cpu().numpy())
         for name in ball_terms:
             rec[name].append(policy[:, frames[name]])
     perception = {k: getattr(cmd, k) for k in PERCEPTION_KEYS}

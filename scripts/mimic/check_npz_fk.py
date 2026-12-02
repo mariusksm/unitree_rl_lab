@@ -12,6 +12,7 @@ our asset matches to about a millimetre. Also reports how far the clips go beyon
 import argparse
 import importlib.util
 import os
+import sys
 
 from isaaclab.app import AppLauncher
 
@@ -119,4 +120,7 @@ def main():
 
 if __name__ == "__main__":
     main()
-    simulation_app.close()
+    # Kit's shutdown can hang with one core busy (2026-12-02, twice), and it ends the process without flushing a
+    # redirected stdout: flush, then leave without it
+    sys.stdout.flush()
+    os._exit(0)

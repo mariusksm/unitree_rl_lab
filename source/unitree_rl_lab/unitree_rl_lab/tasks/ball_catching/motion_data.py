@@ -285,6 +285,61 @@ def mirror_catch_entry(entry: dict, axis: int = MIRROR_AXIS) -> dict:
     return out
 
 
+# ── The thrower's wind-up (Unified 7) ───────────────────────────────────────────────────────────────────────────────
+# The recordings mark the ball as visible from the release on, but hold its position before that as well: in the
+# thrower's hand, swinging back and forward into the throw (in 0.2 s it gains 4.7 m/s, median of the takes). VICON sees
+# that ball, so a policy that gets the ball before the throw (BallCommandCfg.show_parked_ball_prob) has to see this
+# motion and not take it for a throw.
+WINDUP_S = 0.5  # s before the release that a path covers
+MAX_WINDUP_REACH = 0.9  # m from the release point: farther than a thrower's hand gets within WINDUP_S (take 85: 1.24 m,
+#                         the ball comes up from 0.83 m below the release point; the other takes stay within 0.78 m)
+MIN_FLIGHT_FRAMES = 20  # recording frames of flight a take needs, as in the analysis of 2026-11-20
+
+
+def windup_paths(ball_files: Sequence[str], step_dt: float = 0.02, duration_s: float = WINDUP_S) -> list[dict]:
+    """The ball's path in the thrower's hand before the release, per recording that has one.
+
+    Each entry: ``path`` (frames, 3), the ball's offset from the release point at the control steps before the release
+    (one frame per ``step_dt``, the last one the release itself = (0, 0, 0)), as [along the horizontal direction of the
+    throw, to its left, up] in m; ``release_speed`` (m/s), the mean speed over the first 0.05 s of the flight, to
+    scale a path to another throw; ``file``. A take with less than ``duration_s`` of data before its release starts
+    with the ball resting where its data begins.
+    """
+    frames = int(round(duration_s / step_dt))
+    out = []
+    for path in ball_files:
+        if path is None:
+            continue
+        rec = np.load(path)
+        if "ball_pos" not in rec or "ball_visible" not in rec:
+            continue
+        fps = float(np.asarray(rec["fps"]).reshape(-1)[0])
+        visible = np.flatnonzero(rec["ball_visible"])
+        pos = np.asarray(rec["ball_pos"], dtype=np.float64)
+        ahead = int(round(0.05 * fps))
+        if len(visible) < MIN_FLIGHT_FRAMES or visible[0] < ahead or not np.isfinite(pos[: visible[0] + ahead + 1]).all():
+            continue
+        release = int(visible[0])  # first frame of the flight
+        velocity = (pos[release + ahead] - pos[release]) * fps / ahead
+        horizontal = float(np.linalg.norm(velocity[:2]))
+        if horizontal < 0.5:  # no direction of the throw to speak of
+            continue
+        heading = velocity[:2] / horizontal
+        left = np.array([-heading[1], heading[0]])
+        # the ball at every control step before the release, the release last, interpolated between the recording's
+        # frames (120 Hz against 50 Hz: the nearest frame would make the steps alternately long and short); before
+        # the data begins: its first frame
+        times = release / fps - np.arange(frames, -1, -1) * step_dt
+        recorded = np.arange(release + 1) / fps
+        at_steps = np.stack([np.interp(times, recorded, pos[: release + 1, k]) for k in range(3)], axis=-1)
+        rel = at_steps - pos[release]
+        local = np.stack([rel[:, :2] @ heading, rel[:, :2] @ left, rel[:, 2]], axis=-1)
+        if np.linalg.norm(local, axis=-1).max() > MAX_WINDUP_REACH:
+            continue
+        out.append({"path": local.tolist(), "release_speed": float(np.linalg.norm(velocity)), "file": os.path.basename(path)})
+    return out
+
+
 def align_recording(clip: np.lib.npyio.NpzFile, rec: np.lib.npyio.NpzFile, joint_names: Sequence[str]) -> dict | None:
     """Time alignment of a recording with its clip by the best joint-angle match.
 

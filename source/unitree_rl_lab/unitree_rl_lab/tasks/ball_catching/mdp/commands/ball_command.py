@@ -298,10 +298,13 @@ class BallCommand(CommandTerm):
         """Flight time from the apex alone, before ``max_horizontal_speed`` (``aim_at_launch`` recomputes the cap)."""
         self._aim_b = torch.zeros(self.num_envs, 2, device=self.device)
         """Sampled aim point in the heading frame (forward, left of the root), for ``aim_at_launch``."""
+        self._level = torch.zeros(self.num_envs, device=self.device)
+        """Level in [0, ``difficulty``] that the current throw drew for its staged ranges."""
         self._drag_coeff = torch.zeros(self.num_envs, device=self.device)
         """k = 0.5 * air density * drag coefficient * cross-section [kg/m]; drag force = -k |v| v."""
         self._ball_mass: torch.Tensor | None = None  # read at the first launch (after the startup mass DR)
-        self._ball_area = math.pi * float(self.ball.cfg.spawn.radius) ** 2
+        self._ball_radius = float(self.ball.cfg.spawn.radius)
+        self._ball_area = math.pi * self._ball_radius**2
         self._in_zone = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
         # perception (VICON model): ring buffer of the true measurements, read with a per-throw delay
@@ -324,6 +327,26 @@ class BallCommand(CommandTerm):
         self._sway_omega = torch.zeros(self.num_envs, 1, device=self.device)
         self._sway_phase = torch.zeros(self.num_envs, 3, device=self.device)
         self._sway_clock = torch.zeros(self.num_envs, 1, device=self.device)
+        # the thrower's wind-up before a reported throw (cfg.windup_paths): recorded paths and what each throw draws
+        self._windup: torch.Tensor | None = None
+        if cfg.windup_paths:
+            self._windup = torch.tensor([p["path"] for p in cfg.windup_paths], dtype=torch.float, device=self.device)
+            self._windup_speed = torch.tensor(
+                [p["release_speed"] for p in cfg.windup_paths], dtype=torch.float, device=self.device
+            )
+        self._windup_index = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self._windup_scale = torch.ones(self.num_envs, device=self.device)
+        self._windup_dir = torch.zeros(self.num_envs, 2, device=self.device)
+        self._windup_dir[:, 0] = 1.0
+        # throws beyond reach (cfg.unreachable_share)
+        self.unreachable = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        """This throw is aimed beyond the arms' reach (``unreachable_share``)."""
+        self.not_in_play = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        """This throw does not count as a throw to catch (``unreachable_not_in_play``): it cannot be confirmed or held,
+        pays no approach reward, and losing it is no failure."""
+        self._unreachable_aim = torch.full((self.num_envs, 3), float("nan"), device=self.device)
+        """What an unreachable throw fixes of its aim point, seen from the robot: forward and left of the root (m, in
+        its heading frame) and the height above the ground; NaN where the throw keeps its own value."""
         self.ball_lost = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         """The launched ball is lost for this throw (``hide_lost_ball_below`` / ``_beyond``); the tracker no longer
         reports it."""
@@ -481,6 +504,7 @@ class BallCommand(CommandTerm):
         # success-gated curriculum (Advanced-E): each throw draws a level in [0, difficulty] and interpolates the bounds
         # of the staged ranges from their easy (``*_range``) to their hard values (``*_range_hard``)
         level = torch.rand(n, device=device) * cfg.difficulty
+        self._level[env_ids] = level
 
         def staged(easy: tuple[float, float], hard: tuple[float, float] | None) -> torch.Tensor:
             if hard is None:
@@ -489,8 +513,17 @@ class BallCommand(CommandTerm):
             high = easy[1] + level * (hard[1] - easy[1])
             return low + torch.rand(n, device=device) * (high - low)
 
-        distance = sample_uniform(*cfg.throw_distance_range, (n,), device)
-        azimuth = sample_uniform(*cfg.throw_direction_range, (n,), device)
+        # staged_easy (Unified 7): the same level also widens where the throw comes from, from the easy range given
+        # there to the field's own
+        easy = cfg.staged_easy or {}
+        if "throw_distance_range" in easy:
+            distance = staged(easy["throw_distance_range"], cfg.throw_distance_range)
+        else:
+            distance = sample_uniform(*cfg.throw_distance_range, (n,), device)
+        if "throw_direction_range" in easy:
+            azimuth = staged(easy["throw_direction_range"], cfg.throw_direction_range)
+        else:
+            azimuth = sample_uniform(*cfg.throw_direction_range, (n,), device)
         if cfg.frontal_share > 0.0:
             # a share of throws from the front, as the recorded ones (2.8-3.3 m straight ahead)
             frontal = torch.rand(n, device=device) < cfg.frontal_share
@@ -504,14 +537,43 @@ class BallCommand(CommandTerm):
         aim = torch.zeros(n, 3, device=device)
         aim[:, 0] = staged(cfg.target_forward_range, cfg.target_forward_range_hard)
         aim[:, 1] = staged(cfg.target_lateral_range, cfg.target_lateral_range_hard)
+        # what an unreachable throw fixes of its aim point (forward, left, height above the ground); NaN: as drawn
+        fixed = torch.full((n, 3), float("nan"), device=device)
+        self.unreachable[env_ids] = False
         if cfg.unreachable_share > 0.0:
-            # a share aimed beyond the arms' reach, to either side: the robot has to let it go and stay upright
+            # a share aimed beyond the arms' reach: the robot has to let it go and stay upright
             far = torch.rand(n, device=device) < cfg.unreachable_share
             side = torch.where(torch.rand(n, device=device) < 0.5, -1.0, 1.0)
-            aim[:, 1] = torch.where(far, side * sample_uniform(*cfg.unreachable_lateral_range, (n,), device), aim[:, 1])
+            lateral = side * sample_uniform(*cfg.unreachable_lateral_range, (n,), device)
+            kinds = tuple(cfg.unreachable_kinds)
+            if kinds == ("lateral",):  # to either side (Advanced-S); nothing else is drawn
+                aim[:, 1] = torch.where(far, lateral, aim[:, 1])
+                fixed[:, 1] = torch.where(far, lateral, fixed[:, 1])
+            else:
+                kind = torch.randint(0, len(kinds), (n,), device=device)
+                short = sample_uniform(*cfg.unreachable_short_range, (n,), device)
+                over_height = sample_uniform(*cfg.unreachable_over_height_range, (n,), device)
+                over_back = sample_uniform(*cfg.unreachable_over_back_range, (n,), device)
+                for k, name in enumerate(kinds):
+                    hit = far & (kind == k)
+                    if name == "lateral":
+                        fixed[hit, 1] = lateral[hit]
+                    elif name == "short":  # meets the floor in front of the robot
+                        fixed[hit, 0] = short[hit]
+                        fixed[hit, 2] = self._ball_radius
+                    elif name == "over":  # passes over its head and comes down behind it
+                        fixed[hit, 0] = -over_back[hit]
+                        fixed[hit, 2] = over_height[hit]
+                    else:
+                        raise ValueError(f"BallCommandCfg.unreachable_kinds: unknown kind '{name}'")
+                aim[:, :2] = torch.where(torch.isnan(fixed[:, :2]), aim[:, :2], fixed[:, :2])
+            self.unreachable[env_ids] = far
+        self._unreachable_aim[env_ids] = fixed
+        self.not_in_play[env_ids] = self.unreachable[env_ids] & bool(cfg.unreachable_not_in_play)
         self._aim_b[env_ids] = aim[:, :2]
         target = root_pos + quat_apply(heading, aim)
-        target[:, 2] = ground_z + staged(cfg.target_height_range, cfg.target_height_range_hard)
+        height = staged(cfg.target_height_range, cfg.target_height_range_hard)
+        target[:, 2] = ground_z + torch.where(torch.isnan(fixed[:, 2]), height, fixed[:, 2])
         self._target_pos[env_ids] = target
 
         # the lob's apex fixes the flight time; farther throws are then faster, as with a human thrower
@@ -604,6 +666,17 @@ class BallCommand(CommandTerm):
             frequency = sample_uniform(*cfg.parked_ball_sway_freq_range, (n, 1), self.device)
             self._sway_omega[env_ids] = 2.0 * math.pi * frequency
             self._sway_phase[env_ids] = sample_uniform(0.0, 2.0 * math.pi, (n, 3), self.device)
+            if self._windup is not None:
+                index = torch.randint(0, self._windup.shape[0], (n,), device=self.device)
+                self._windup_index[env_ids] = index
+                # along the throw as it is planned now, scaled to its speed (drag-free; the launch may still move
+                # the aim, see aim_at_launch and the synced command)
+                delta = self._target_pos[env_ids] - self._spawn_pos[env_ids]
+                time = self._flight_time[env_ids].unsqueeze(1)
+                speed = torch.norm((delta - 0.5 * self._gravity * time**2) / time, dim=-1)
+                # the path stretches with the speed: at most by half, or a long swing leaves a thrower's reach
+                self._windup_scale[env_ids] = (speed / self._windup_speed[index]).clamp(0.6, 1.5)
+                self._windup_dir[env_ids] = delta[:, :2] / torch.norm(delta[:, :2], dim=-1, keepdim=True).clamp(min=1e-6)
         self.ball_lost[env_ids] = False
         self.ball_gated[env_ids] = False
         self._gate_decided[env_ids] = False
@@ -662,7 +735,11 @@ class BallCommand(CommandTerm):
             self._flight_time[env_ids],
             self._drag_coeff[env_ids] / self._ball_mass[env_ids],
         )
-        throw_vel += torch.randn(n, 3, device=self.device) * self.cfg.velocity_noise
+        noise = self.cfg.velocity_noise
+        if self.cfg.staged_easy and "velocity_noise" in self.cfg.staged_easy:
+            easy = float(self.cfg.staged_easy["velocity_noise"])
+            noise = (easy + self._level[env_ids] * (noise - easy)).unsqueeze(1)
+        throw_vel += torch.randn(n, 3, device=self.device) * noise
 
         root_state = torch.cat(
             [
@@ -871,6 +948,8 @@ class BallCommand(CommandTerm):
         (pre-throw) ball never counts.
         """
         cfg = self.cfg
+        if cfg.unreachable_not_in_play:
+            in_flight = in_flight & ~self.not_in_play
         ball_pos = self.ball.data.root_pos_w
         ball_vel = self.ball.data.root_lin_vel_w
         root_pos = self.robot.data.root_pos_w
@@ -961,9 +1040,17 @@ class BallCommand(CommandTerm):
             # its own clock: the synced command of Unified does not count time_until_throw down
             self._sway_clock += self._env.step_dt
             angle = self._sway_omega * self._sway_clock + self._sway_phase
-            pos_b = torch.where(parked, pos_b + self._sway_amp * torch.sin(angle), pos_b)
-            vel_b = torch.where(parked, vel_b + self._sway_amp * self._sway_omega * torch.cos(angle), vel_b)
+            offset = self._sway_amp * torch.sin(angle)
+            offset_vel = self._sway_amp * self._sway_omega * torch.cos(angle)
+            if self._windup is not None:
+                windup, windup_vel = self._windup_offset(heading)
+                offset, offset_vel = offset + windup, offset_vel + windup_vel
+            pos_b = torch.where(parked, pos_b + offset, pos_b)
+            vel_b = torch.where(parked, vel_b + offset_vel, vel_b)
             detected = flying | parked.squeeze(1)
+            if cfg.report_through_release:
+                # a ball tracked in the hand stays tracked through the release: no gap of the detection delay
+                detected = detected | (self._show_parked & self.launched & ~self.ball_lost)
         burst_start = (self._dropout_left == 0) & (torch.rand(n, device=self.device) < cfg.obs_dropout_prob)
         burst_length = torch.randint(1, cfg.obs_dropout_max_steps + 1, (n,), device=self.device)
         self._dropout_left = torch.where(burst_start, burst_length, self._dropout_left)
@@ -1037,6 +1124,29 @@ class BallCommand(CommandTerm):
             self._flag_now = torch.where(valid, self._meas_ballistic[env_ids, read], self._flag_now)
             self.ball_in_flight = self._flag_now & self.ball_visible
         self._intercept_cache = None
+
+    def _windup_offset(self, heading: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Where the thrower's hand holds the ball relative to the release point, and how fast it moves, in the
+        root's yaw frame: the throw's recorded wind-up path (``windup_paths``), scaled to the throw's speed, read at
+        the control steps left until the launch. Long before the launch that is the path's first point, where the
+        hand rests; in the last steps the ball swings into the release point, which the path reaches at the launch."""
+        step_dt = self._env.step_dt
+        last = self._windup.shape[1] - 1
+        # control steps until the launch step (the tolerance keeps float noise at whole steps from adding one)
+        steps_left = torch.ceil(self.time_to_launch / step_dt - 1e-4).long()
+        frame = (last - steps_left).clamp(0, last)
+        scale = self._windup_scale.unsqueeze(1)
+        point = self._windup[self._windup_index, frame] * scale
+        before = self._windup[self._windup_index, (frame - 1).clamp(min=0)] * scale
+        velocity = (point - before) / step_dt
+        along = self._windup_dir
+        left = torch.stack([-along[:, 1], along[:, 0]], dim=-1)
+
+        def to_yaw_frame(local: torch.Tensor) -> torch.Tensor:
+            world_xy = local[:, 0:1] * along + local[:, 1:2] * left
+            return quat_apply_inverse(heading, torch.cat([world_xy, local[:, 2:3]], dim=-1))
+
+        return to_yaw_frame(point), to_yaw_frame(velocity)
 
     def _update_flight_flag(self, detected: torch.Tensor) -> torch.Tensor:
         """``flight_flag``: update ``airborne`` and return what the pipeline says about this step's measurement: is
@@ -1135,6 +1245,12 @@ class BallCommandCfg(CommandTermCfg):
     #    the curriculum ``mdp.success_gated_difficulty`` (target "throws") ──
     difficulty: float = 0.0
     """Difficulty in [0, 1] of the staged ranges (0: the easy ranges only). Set at runtime by the curriculum."""
+
+    staged_easy: dict | None = None
+    """Easy values of further fields that are staged per throw (the curriculum ``mdp.throw_difficulty`` of Unified 7
+    sets it): ``throw_distance_range``, ``throw_direction_range`` and ``velocity_noise``. A throw at level l draws from
+    the range (or uses the noise) that lies the share l of the way from the easy value here to the field's own value.
+    None: the fields as they are."""
 
     target_forward_range_hard: tuple[float, float] | None = None
     """Aim point distance (m) in front of the root at difficulty 1. None: not staged."""
@@ -1319,6 +1435,48 @@ class BallCommandCfg(CommandTermCfg):
 
     unreachable_lateral_range: tuple[float, float] = (0.6, 1.0)
     """Lateral distance (m) of the aim point of an unreachable throw from the root, to the left or right."""
+
+    unreachable_kinds: tuple = ("lateral",)
+    """Ways an unreachable throw misses, one drawn per such throw. Each fixes part of the aim point, seen from the
+    robot (its heading frame; in Unified at the launch), and leaves the rest as the throw has it:
+
+    - ``"lateral"``: ``unreachable_lateral_range`` to either side of the root.
+    - ``"short"``: the ball meets the floor ``unreachable_short_range`` in front of the root at the time it was due
+      at the hands, a throw with too little in it. It then bounces on towards the feet.
+    - ``"over"``: the ball passes ``unreachable_over_back_range`` behind the root at ``unreachable_over_height_range``
+      above the ground, over the head, and comes down behind the robot.
+
+    Advanced-S has the lateral ones only; Unified 7 all three (the dive after a ball beyond reach was measured
+    sideways, but a throw can miss in every direction). The G1's palms reach about 0.5 m from the shoulder joints,
+    which stand 1.07 m high: 1.57 m overhead."""
+
+    unreachable_short_range: tuple[float, float] = (0.6, 1.2)
+    """``"short"``: where the ball meets the floor, this far in front of the root (m)."""
+
+    unreachable_over_height_range: tuple[float, float] = (1.9, 2.5)
+    """``"over"``: the height above the ground (m) at which the ball passes behind the robot."""
+
+    unreachable_over_back_range: tuple[float, float] = (0.4, 0.9)
+    """``"over"``: how far behind the root (m) the ball is at that height."""
+
+    unreachable_not_in_play: bool = False
+    """An unreachable throw is no throw to catch (Unified 7): it cannot be confirmed or held, the approach rewards
+    are zero for it (``not_in_play``), and the terminations and curricula that read ``not_in_play`` do not count its
+    loss as a failure. So nothing pays for going after it, and letting it go costs nothing."""
+
+    windup_paths: list | None = None
+    """The thrower's wind-up before a throw whose ball is reported already in the hand (``show_parked_ball_prob``):
+    recorded paths from ``motion_data.windup_paths`` (per path ``path``, the ball's offsets from the release point at
+    the control steps before the release as [along the throw, to its left, up], and ``release_speed``). Each such
+    throw draws one path, turns it into the direction of the throw and scales it to its speed. The reported ball then
+    rests at the path's first point (the hand, about 0.4 m behind and 0.2 m below the release point), sways there,
+    and swings along the path into the release during its last 0.5 s. Only the report moves; the simulated ball waits
+    at the release point. None: the reported ball sways around the release point."""
+
+    report_through_release: bool = False
+    """A ball that was reported before the launch stays reported through the release. False: like every throw it is
+    reported only once the detection delay has passed, which leaves a gap that a tracker following the ball in the
+    hand would not have."""
 
     aim_at_launch: bool = False
     """Aim each throw at the robot as it stands at the launch (Advanced-S), as a thrower aims where the robot is when

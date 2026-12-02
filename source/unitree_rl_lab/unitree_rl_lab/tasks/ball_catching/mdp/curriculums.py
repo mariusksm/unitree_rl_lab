@@ -92,6 +92,109 @@ def ball_throw_curriculum(
     return p
 
 
+class throw_difficulty(ManagerTermBase):
+    """Difficulty of the throws and of the perception raised by success (K5 of the Unified-7 plan, for a run from
+    scratch; ``success_gated_difficulty`` serves the fine-tuned stages D and E).
+
+    ``easy`` and ``final`` map ``BallCommandCfg`` fields to their values at difficulty 0 and 1, as for
+    ``ball_throw_curriculum``, which raised them linearly over the training steps. That schedule did not ask whether the
+    policy kept up: in the sixth Unified run the catch rate fell from 69 to 40 % around iteration 10 400. Here one
+    difficulty in [0, 1] rises by ``step`` per call while the success rate of the finished throws is at least ``up``
+    and falls by ``step`` while it is below ``down`` (an exponential moving average over the calls, ``smoothing``).
+
+    - **Per throw** (``per_throw``: where the throw comes from and its launch noise): the ball command draws a level
+      uniform in [0, difficulty] for every throw and stages these fields at that level
+      (``BallCommandCfg.staged_easy``), so the easy throws stay in the mix.
+    - **For all throws** (the other fields: the hold rules and the perception): set at the difficulty itself. At
+      difficulty 1 every throw then has the perception assumed for the robot, not a mix that mostly has less.
+    - **Floor by time:** the difficulty is at least the share of the way from ``floor_start_step`` to
+      ``floor_end_step`` (env steps), but at most ``floor_max``. A policy that catches nothing yet still gets off the
+      easiest throws; above ``floor_max`` only success raises the difficulty.
+    - **What counts:** throws that were launched and are in play (``BallCommand.not_in_play``: throws beyond reach do
+      not count). A success is ``ball_caught``, a failure any of ``failure_terms`` (a lost ball; in Unified also
+      leaving the reference after the launch). The term is called at resets only, so a Unified cycle that ends
+      without one (the ball neither held to the end nor lost when its clip ends, 5 % of the sixth run's throws) is
+      not counted.
+    - **State:** ``state()`` / ``load_state()`` hold the difficulty and the success rate; ``train.py`` saves them with
+      every checkpoint and restores them on a resume. ``success_gated_difficulty`` starts over at every resume.
+
+    Called at every reset, before the terminations and the command are reset. Logged as
+    ``Curriculum/<term>/difficulty``, ``/success_rate`` and ``/floor``.
+    """
+
+    def __init__(self, cfg: CurriculumTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        params = cfg.params
+        self.command = env.command_manager.get_term(params.get("command_name", "ball_throw"))
+        self.easy, self.final = dict(params["easy"]), dict(params["final"])
+        self.per_throw = tuple(params.get("per_throw", ()))
+        command_cfg = self.command.cfg
+        # a misspelled field would be set on the config and change nothing (pitfall 13)
+        unknown = [k for k in (*self.easy, *self.per_throw) if not hasattr(command_cfg, k) or k not in self.final]
+        unknown += [k for k in self.per_throw if k not in self.easy]
+        if unknown:
+            raise ValueError(f"throw_difficulty: no such field of the ball command, or no easy / final value: {unknown}")
+        self.difficulty = float(params.get("start", 0.0))
+        self.success_rate = 0.0
+        self.floor = 0.0
+        command_cfg.staged_easy = {key: self.easy[key] for key in self.per_throw}
+        for key in self.per_throw:  # the command stages these between the easy value and the field's own
+            setattr(command_cfg, key, self.final[key])
+        self._apply()
+
+    def _apply(self):
+        command_cfg = self.command.cfg
+        command_cfg.difficulty = self.difficulty
+        for key, easy in self.easy.items():
+            if key not in self.per_throw:
+                setattr(command_cfg, key, _lerp(easy, self.final[key], self.difficulty))
+
+    def state(self) -> dict[str, float]:
+        return {"difficulty": self.difficulty, "success_rate": self.success_rate}
+
+    def load_state(self, state: dict[str, float]):
+        self.difficulty = float(state["difficulty"])
+        self.success_rate = float(state["success_rate"])
+        self._apply()
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        env_ids: Sequence[int],
+        easy: dict,
+        final: dict,
+        per_throw: tuple = (),
+        failure_terms: tuple = ("ball_dropped", "ball_missed"),
+        up: float = 0.7,
+        down: float = 0.5,
+        step: float = 1e-4,
+        smoothing: float = 0.01,
+        start: float = 0.0,
+        floor_start_step: int = 0,
+        floor_end_step: int = 0,
+        floor_max: float = 0.0,
+        command_name: str = "ball_throw",
+    ) -> dict[str, float]:
+        tm = env.termination_manager
+        counted = self.command.launched[env_ids] & ~self.command.not_in_play[env_ids]
+        failed = torch.zeros_like(counted)
+        for name in failure_terms:
+            if name in tm.active_terms:
+                failed = failed | tm.get_term(name)[env_ids]
+        failures = int((failed & counted).sum())
+        successes = int((tm.get_term("ball_caught")[env_ids] & counted).sum()) if "ball_caught" in tm.active_terms else 0
+        if successes + failures > 0:
+            self.success_rate += smoothing * (successes / (successes + failures) - self.success_rate)
+            if self.success_rate >= up:
+                self.difficulty = min(1.0, self.difficulty + step)
+            elif self.success_rate < down:
+                self.difficulty = max(0.0, self.difficulty - step)
+        self.floor = min(floor_max, _progress(env, floor_start_step, floor_end_step)) if floor_max > 0.0 else 0.0
+        self.difficulty = max(self.difficulty, self.floor)
+        self._apply()
+        return {"difficulty": self.difficulty, "success_rate": self.success_rate, "floor": self.floor}
+
+
 class success_gated_difficulty(ManagerTermBase):
     """Success-gated curriculum (as in Phillip's g1-catch; Advanced-D and -E): a difficulty in [0, 1] that rises by
     ``step`` per call while the success rate of the finished throws is at least ``up`` and falls by ``step`` while it is

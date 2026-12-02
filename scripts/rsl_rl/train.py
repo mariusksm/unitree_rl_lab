@@ -211,6 +211,22 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     # write git state to logs
     runner.add_git_repo_to_log(__file__)
+
+    # curricula with a state of their own (class terms with state() / load_state(): the success-gated difficulty of
+    # Unified 7) are saved with every checkpoint, in its "infos", and restored on a full resume below
+    def stateful_curricula() -> dict:
+        manager = getattr(env.unwrapped, "curriculum_manager", None)
+        if manager is None:
+            return {}
+        return {n: c.func for n, c in zip(manager._term_names, manager._term_cfgs) if hasattr(c.func, "load_state")}
+
+    save_checkpoint = runner.save
+
+    def save_with_curricula(path: str, infos: dict | None = None):
+        states = {name: term.state() for name, term in stateful_curricula().items()}
+        save_checkpoint(path, {**(infos or {}), "curriculum_state": states} if states else infos)
+
+    runner.save = save_with_curricula
     # load the checkpoint
     if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
@@ -220,7 +236,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             # iteration counter would corrupt the first updates of the new task
             runner.load(resume_path, load_cfg={"actor": True, "critic": False, "optimizer": False, "iteration": False})
         else:
-            runner.load(resume_path)
+            infos = runner.load(resume_path)
+            for name, state in ((infos or {}).get("curriculum_state") or {}).items():
+                if name in stateful_curricula():
+                    stateful_curricula()[name].load_state(state)
+                    print(f"[INFO]: Curriculum '{name}' continues at {state}")
             # step-based curricula read common_step_counter, which a new process starts at 0: continue them at the
             # checkpoint's iteration instead of restarting from the easy settings (not with --finetune: new task)
             env.unwrapped.common_step_counter = runner.current_learning_iteration * agent_cfg.num_steps_per_env

@@ -164,6 +164,15 @@ class MotionCommand(CommandTerm):
         new cycle even when the new start time lies after the old one."""
         self.cycle_start_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         """Time step at which each env's current cycle started."""
+        self.stand_still = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        """The reference of this cycle keeps standing in its waiting pose: its frame stops at the end of the lead-in
+        (without a lead-in: the first frame) while ``time_steps`` runs on, so the cycle keeps its length and timing.
+        Set per cycle with :meth:`set_stand_still` (``SyncedBallCommand``: a throw beyond reach), cleared at every
+        resample."""
+        self._stand_frame = max(self.motion.start_hold_frames - 1, 0)
+        self.frames = self.time_steps.clone()
+        """Frame of each env's reference: ``time_steps``, or the waiting pose for cycles with ``stand_still``. Kept
+        up to date by :meth:`_refresh_frames` wherever ``time_steps`` or ``stand_still`` change."""
         self._start_bin_terms: list[str] | None = None  # resolved at the first failure (no termination manager yet)
         self.body_pos_relative_w = torch.zeros(self.num_envs, len(cfg.body_names), 3, device=self.device)
         self.body_quat_relative_w = torch.zeros(self.num_envs, len(cfg.body_names), 4, device=self.device)
@@ -196,48 +205,56 @@ class MotionCommand(CommandTerm):
     def command(self) -> torch.Tensor:
         return torch.cat([self.joint_pos, self.joint_vel], dim=1)
 
+    def _refresh_frames(self):
+        self.frames = torch.where(self.stand_still, self.time_steps.clamp(max=self._stand_frame), self.time_steps)
+
+    def set_stand_still(self, env_ids: Sequence[int], stand: torch.Tensor):
+        """Let the reference of the current cycle of ``env_ids`` keep standing in its waiting pose (``stand`` true)."""
+        self.stand_still[env_ids] = stand
+        self._refresh_frames()
+
     @property
     def joint_pos(self) -> torch.Tensor:
-        return self.motion.joint_pos[self.clip_ids, self.time_steps]
+        return self.motion.joint_pos[self.clip_ids, self.frames]
 
     @property
     def joint_vel(self) -> torch.Tensor:
-        return self.motion.joint_vel[self.clip_ids, self.time_steps]
+        return self.motion.joint_vel[self.clip_ids, self.frames]
 
     @property
     def body_pos_w(self) -> torch.Tensor:
-        return self.motion.body_pos_w[self.clip_ids, self.time_steps] + self._env.scene.env_origins[:, None, :]
+        return self.motion.body_pos_w[self.clip_ids, self.frames] + self._env.scene.env_origins[:, None, :]
 
     @property
     def body_quat_w(self) -> torch.Tensor:
-        return self.motion.body_quat_w[self.clip_ids, self.time_steps]
+        return self.motion.body_quat_w[self.clip_ids, self.frames]
 
     @property
     def body_lin_vel_w(self) -> torch.Tensor:
-        return self.motion.body_lin_vel_w[self.clip_ids, self.time_steps]
+        return self.motion.body_lin_vel_w[self.clip_ids, self.frames]
 
     @property
     def body_ang_vel_w(self) -> torch.Tensor:
-        return self.motion.body_ang_vel_w[self.clip_ids, self.time_steps]
+        return self.motion.body_ang_vel_w[self.clip_ids, self.frames]
 
     @property
     def anchor_pos_w(self) -> torch.Tensor:
         return (
-            self.motion.body_pos_w[self.clip_ids, self.time_steps, self.motion_anchor_body_index]
+            self.motion.body_pos_w[self.clip_ids, self.frames, self.motion_anchor_body_index]
             + self._env.scene.env_origins
         )
 
     @property
     def anchor_quat_w(self) -> torch.Tensor:
-        return self.motion.body_quat_w[self.clip_ids, self.time_steps, self.motion_anchor_body_index]
+        return self.motion.body_quat_w[self.clip_ids, self.frames, self.motion_anchor_body_index]
 
     @property
     def anchor_lin_vel_w(self) -> torch.Tensor:
-        return self.motion.body_lin_vel_w[self.clip_ids, self.time_steps, self.motion_anchor_body_index]
+        return self.motion.body_lin_vel_w[self.clip_ids, self.frames, self.motion_anchor_body_index]
 
     @property
     def anchor_ang_vel_w(self) -> torch.Tensor:
-        return self.motion.body_ang_vel_w[self.clip_ids, self.time_steps, self.motion_anchor_body_index]
+        return self.motion.body_ang_vel_w[self.clip_ids, self.frames, self.motion_anchor_body_index]
 
     @property
     def robot_joint_pos(self) -> torch.Tensor:
@@ -377,6 +394,8 @@ class MotionCommand(CommandTerm):
             return
         self._adaptive_sampling(env_ids)
         self.resample_count[env_ids] += 1
+        self.stand_still[env_ids] = False  # a term that wants this cycle's reference to stand sets it after this
+        self._refresh_frames()
 
         root_pos = self.body_pos_w[:, 0].clone()
         root_ori = self.body_quat_w[:, 0].clone()
@@ -425,6 +444,7 @@ class MotionCommand(CommandTerm):
 
     def _update_command(self):
         self.time_steps += 1
+        self._refresh_frames()
         env_ids = torch.where(self.time_steps >= self.motion.time_step_total[self.clip_ids])[0]
         self._resample_command(env_ids)
 

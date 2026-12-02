@@ -431,7 +431,7 @@ def throws(sim: Sim):
     for episode in range(args.throws):
         sim.reset_robot()
         throw = Throw(sim.cmd_cfg, d.qpos[:3].copy(), yaw_of(d.qpos[3:7]), area, rng, wait, not args.uniform_wait)
-        perception.reset()
+        perception.reset(throw=throw)
         catch.reset()
         sim.set_ball(throw.release)
         mujoco.mj_forward(sim.m, d)
@@ -498,7 +498,8 @@ def throws(sim: Sim):
             if catch.secured_steps > 0:
                 held_torso.append(torso_force)
             perception.update(in_flight, time_since_throw, ball_pos, ball_vel, d.qpos[:3], d.qpos[3:7], catch.in_zone,
-                              throw.flight_time, touching=sim.ball_touching)
+                              throw.flight_time, touching=sim.ball_touching,
+                              time_to_launch=max(time_until_throw, 0.0))
             obs = sim.observation(perception.actor_terms())
             if args.debug_ball and episode == 0 and in_flight:
                 rel, tilt = np.round(ball_pos - d.qpos[:3], 2), np.degrees(sim.pelvis_tilt())

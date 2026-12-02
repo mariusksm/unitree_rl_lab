@@ -33,6 +33,7 @@ def main():
     intercept = json.loads(str(d["intercept"])) if "intercept" in d else None
     contract_2 = bool(cfg.get("flight_flag"))
     steps, envs = d["reset"].shape
+    has_windup = "windup_index" in d
     print(f"{steps} steps x {envs} envs, deterministic: {bool(d['deterministic'])}, terms {names}, perception {cfg}")
 
     worst = {name: 0.0 for name in names}
@@ -44,7 +45,9 @@ def main():
         started = False
         for t in range(steps):
             if d["reset"][t, e]:
-                perception.reset()
+                # the wind-up of the new throw as Isaac drew it (recordings since the Unified-7 work packages)
+                windup = (d["windup_index"][t, e], d["windup_scale"][t, e], d["windup_dir"][t, e]) if has_windup else None
+                perception.reset(windup=windup)
                 started = True
             if not started:
                 continue  # the perception state before the first recorded reset is unknown
@@ -54,7 +57,8 @@ def main():
             launched = bool(d["launched"][t, e])
             touching = launched and not bool(d["airborne"][t, e]) if contract_2 else False
             perception.update(
-                launched, float(d["time_since_throw"][t, e]), ball_pos, ball_vel, root_pos, root_quat, touching=touching
+                launched, float(d["time_since_throw"][t, e]), ball_pos, ball_vel, root_pos, root_quat, touching=touching,
+                time_to_launch=float(d["time_to_launch"][t, e]) if has_windup else 0.0,
             )
             terms = perception.actor_terms()
             for name in names:

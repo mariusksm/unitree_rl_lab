@@ -109,11 +109,28 @@ def ball_lost_since(
 
     With ``motion_command_name`` (Unified) a lost throw also ends the episode on the last step of its reference clip:
     the next cycle would start there and clear the loss (``SyncedBallCommand._start_cycle``), so a ball dropped late in
-    the hold phase would go unpunished and uncounted by the adaptive sampling."""
+    the hold phase would go unpunished and uncounted by the adaptive sampling.
+
+    A throw that is not in play (``BallCommand.not_in_play``: beyond reach) is left to :func:`ball_let_go`."""
+    return _lost_since(env, wait_s, command_name, motion_command_name, in_play=True)
+
+
+def ball_let_go(
+    env: ManagerBasedRLEnv, wait_s: float, command_name: str = "ball_throw", motion_command_name: str | None = None
+) -> torch.Tensor:
+    """A throw that is not in play (``BallCommand.not_in_play``: aimed beyond reach) was lost at least ``wait_s``
+    seconds ago, or its clip ends: the robot let it go and kept standing, which is what it should do. Same timing as
+    :func:`ball_lost_since`; use it as a truncation (``time_out=True``), so that nothing counts it as a failure."""
+    return _lost_since(env, wait_s, command_name, motion_command_name, in_play=False)
+
+
+def _lost_since(
+    env: ManagerBasedRLEnv, wait_s: float, command_name: str, motion_command_name: str | None, in_play: bool
+) -> torch.Tensor:
     command = env.command_manager.get_term(command_name)
     done = command.time_since_loss >= wait_s
     if motion_command_name is not None:
         motion: MotionCommand = env.command_manager.get_term(motion_command_name)
         # the motion command resamples in the command update after this check, once time_steps reaches the clip length
         done = done | (motion.time_steps + 1 >= motion.motion.time_step_total[motion.clip_ids])
-    return command.throw_failed & done
+    return command.throw_failed & done & (command.not_in_play != in_play)

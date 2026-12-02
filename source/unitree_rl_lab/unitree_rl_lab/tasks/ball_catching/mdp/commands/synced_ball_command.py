@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from isaaclab.utils import configclass
-from isaaclab.utils.math import quat_apply, quat_inv, quat_mul, sample_uniform, yaw_quat
+from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_inv, quat_mul, sample_uniform, yaw_quat
 
 from ...motion_data import G1_HAND_BODY_INDEXES, G1_JOINT_NAMES
 from .ball_command import BallCommand, BallCommandCfg
@@ -193,6 +193,21 @@ class SyncedBallCommand(BallCommand):
             jitter = torch.tensor(self.cfg.catch_point_jitter, device=self.device)
             noise = sample_uniform(-jitter, jitter, (len(env_ids), 3), self.device)
             self._target_pos[env_ids] = self._reference_catch_point_w(env_ids) + noise
+            far = self.unreachable[env_ids]
+            if far.any():
+                # a throw beyond reach takes the part of its aim point that its kind fixes from the robot as it
+                # stands at the launch (forward and left of the root, height above the ground), the rest from the
+                # clip's catch point
+                root_pos = self.robot.data.root_pos_w[env_ids]
+                heading = yaw_quat(self.robot.data.root_quat_w[env_ids])
+                fixed = self._unreachable_aim[env_ids]
+                target = self._target_pos[env_ids]
+                aim = quat_apply_inverse(heading, target - root_pos)
+                aim[:, :2] = torch.where(torch.isnan(fixed[:, :2]), aim[:, :2], fixed[:, :2])
+                moved = root_pos + quat_apply(heading, aim)
+                height = self._env.scene.env_origins[env_ids, 2] + fixed[:, 2]
+                moved[:, 2] = torch.where(torch.isnan(fixed[:, 2]), target[:, 2], height)
+                self._target_pos[env_ids] = torch.where(far.unsqueeze(1), moved, target)
         super()._launch(env_ids)
 
     def _arm(self, env_ids: Sequence[int]):
@@ -213,6 +228,10 @@ class SyncedBallCommand(BallCommand):
         self._reset_perception(env_ids)
         self._arm(env_ids)
         self._cycle[env_ids] = self.motion_command.resample_count[env_ids]
+        if self.cfg.unreachable_reference_stands:
+            # nothing to catch in this cycle: the reference keeps standing in its waiting pose (only where a throw
+            # comes at all: a cycle without one keeps its clip)
+            self.motion_command.set_stand_still(env_ids, self.unreachable[env_ids] & self._armed[env_ids])
 
     def _resample_command(self, env_ids: Sequence[int]):
         if len(env_ids) == 0:
@@ -272,6 +291,12 @@ class SyncedBallCommandCfg(BallCommandCfg):
 
     catch_point_jitter: tuple[float, float, float] = (0.05, 0.05, 0.05)
     """Recorded mode: uniform jitter (±m per world axis) on the re-anchored reference catch point."""
+
+    unreachable_reference_stands: bool = False
+    """In a cycle whose throw is beyond reach (``unreachable_share``) the reference keeps standing in its waiting
+    pose instead of performing its catch (``MotionCommand.stand_still``). The actor sees only the ball: a reference
+    that catches a ball which does not come cannot be told from one that does (pitfall 25), and following it would
+    teach the reach that the robot is to leave out."""
 
     # throw_delay_range is unused in the synced variant (launch is motion-driven); in recorded mode the
     # target_*_range and apex_height_range fields are unused as well (target and flight time come from the clip)

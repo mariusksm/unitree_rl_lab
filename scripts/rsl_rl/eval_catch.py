@@ -440,16 +440,20 @@ HOLD_RULE_KEYS = ("secure_steps", "hold_radius")
 
 
 def apply_curriculum_progress(env_cfg, progress: float | None, hold_rules_progress: float | None) -> dict:
-    """Set the ball command to the values of the training's ``ball_throws`` curriculum at ``progress`` (throws and
-    hold rules) and ``hold_rules_progress`` (hold rules only); None keeps the play config's final values. The play
-    config drops the curriculum, so its easy/final values come from the training config of the same task. Returns
-    the values set."""
+    """Set the ball command to the values of the training's curriculum (``ball_throws`` by training steps, or
+    ``throw_difficulty`` by success in Unified 7) at ``progress`` (throws and hold rules) and ``hold_rules_progress``
+    (hold rules only); None keeps the play config's final values. The play config drops the curriculum, so its
+    easy/final values come from the training config of the same task. Every throw gets the values at ``progress``;
+    the training with ``throw_difficulty`` mixes the levels from 0 up to its difficulty for the fields it stages per
+    throw. Returns the values set."""
     if progress is None and hold_rules_progress is None:
         return {}
     train_cfg = parse_env_cfg(args_cli.task, device=args_cli.device, num_envs=1)
-    term = getattr(train_cfg.curriculum, "ball_throws", None) if train_cfg.curriculum is not None else None
+    term = None
+    for name in ("ball_throws", "throw_difficulty"):  # by training steps (up to the pilot), by success (Unified 7)
+        term = term or (getattr(train_cfg.curriculum, name, None) if train_cfg.curriculum is not None else None)
     if term is None:
-        raise ValueError(f"{args_cli.task} has no ball_throws curriculum")
+        raise ValueError(f"{args_cli.task} has no ball_throws or throw_difficulty curriculum")
     easy, final = term.params["easy"], term.params["final"]
     applied = {}
     for key, easy_value in easy.items():

@@ -242,7 +242,7 @@ def ball_interception_exp(
         hands_vel = robot.data.body_lin_vel_w[:, asset_cfg.body_ids].mean(dim=1)
         error += torch.sum(torch.square(ball.data.root_lin_vel_w - hands_vel), dim=-1) / std_vel**2
     active = command.launched & ~command.confirmed if until_confirmed else command.launched
-    active = active & ~command.throw_failed
+    active = active & ~command.throw_failed & ~command.not_in_play
     reward = torch.exp(-error) * active.float()
     if posture is not None:
         reward = reward * posture_quality(env, **posture)
@@ -460,5 +460,5 @@ def ball_height_penalty(
     low = ball.data.root_pos_w[:, 2] < min_height
     if command_name is not None:
         command = env.command_manager.get_term(command_name)
-        low = low & command.launched & ~command.throw_failed
+        low = low & command.launched & ~command.throw_failed & ~command.not_in_play
     return low.float()
