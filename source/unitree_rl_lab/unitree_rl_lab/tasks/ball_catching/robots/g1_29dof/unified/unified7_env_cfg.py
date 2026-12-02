@@ -8,6 +8,8 @@ which the pilot of 2026-11-24 trained), so each can be checked and switched off 
   for a ball in free flight, the flight flag and the measurement age as actor inputs, five more critic slots, and the
   perception assumed for the live pipeline. It has to be in before the run starts: an actor's input cannot change
   afterwards.
+- **K2** the arms are tied to the reference only once the robot has seen the throw; the held end pose lasts 1 s longer.
+- **K4** a reward for a first palm contact in which the ball stays with the hands.
 - **K6** every clip also left-right mirrored (training only).
 - **K8** half of the cycles start in the FixStand pose of the deploy FSM instead of the reference's pose (training
   only).
@@ -16,14 +18,41 @@ The play config keeps what an evaluation needs to compare with the pilot and the
 poses of the first config. It gets the packages that define the task itself (contract, terminations).
 """
 
+from isaaclab.managers import RewardTermCfg as RewTerm
+from isaaclab.managers import SceneEntityCfg
+
+import unitree_rl_lab.tasks.ball_catching.mdp as mdp
 from unitree_rl_lab.tasks.ball_catching.motion_data import mirror_catch_entry
 from unitree_rl_lab.tasks.ball_catching.obs_contract import apply_contract_2, critic_v2
 
 from ..advanced.ball_catch_env_cfg import DEPLOY_STAND_PELVIS_HEIGHT, DEPLOY_STAND_POSE, START_POSE_NOISE
-from .ball_catch_env_cfg import ObservationsCfg, RobotEnvCfgUnified, RobotPlayEnvCfgUnified
+from .ball_catch_env_cfg import END_HOLD_S, HAND_BODY_NAMES, ObservationsCfg, RobotEnvCfgUnified, RobotPlayEnvCfgUnified
 
 # critic of contract 2 with the reference in its motion slots; kind of episode 0 = with a reference motion
 CriticV2Cfg = critic_v2(ObservationsCfg.CriticCfg, kind=0.0, name="CriticV2Cfg", module=__name__)
+
+# ── K2: the waiting phase. The actor sees no reference, so before a throw nothing tells it where the reference holds
+#    its arms; it waits in a ready pose of its own (the sixth run: forearms raised, a wrist 0.29 m above the
+#    reference's at the 90th percentile), and in the deterministic evaluation 18 % of the episodes ended while waiting
+#    because a wrist was more than 0.3 m off (3 % in the training, with action noise). Decision 2 of the plan (Marius, 2026-11-24): a
+#    ready pose with raised arms is fine as long as no motor works at its limit (the penalty arm_torque_limit stays).
+#    So the arm bodies count in the tracking rewards and in the wrist termination only once a measurement of the
+#    flying ball has reached the robot; the termination waits ARM_GRACE_S longer, the time the arms have to come from
+#    the ready pose to the reference (its hands start to move 0.34 s after the launch in the median, the robot sees
+#    the ball 0.06-0.22 s after it) ──
+ARM_BODY_NAMES = [
+    f"{side}_{link}" for side in ("left", "right") for link in ("shoulder_roll_link", "elbow_link", "wrist_yaw_link")
+]
+ARM_GRACE_S = 0.4
+# the held end pose 1 s longer: 3.9 % of the confirmed catches of the sixth run were cut off by the clip end
+END_HOLD_EXTRA_S = 1.0
+
+# ── K4: the first palm contact. ball_interception pays for hands that move with the ball only once it rests (velocity
+#    kernel 1 m/s against 4-5 m/s at the contact); with 3 m/s it pays for giving way before the contact, and
+#    palm_contact pays for the 0.25 s from the first palm contact in which the ball stays with the hands. At most
+#    0.25 s * weight = 1 per throw, against 10 for the catch bonus: a direction, not a goal of its own ──
+INTERCEPTION_STD_VEL = 3.0
+PALM_CONTACT = {"weight": 4.0, "std": 2.0, "window_s": 0.25}
 
 # ── K8: share of the cycles that start in the FixStand pose. On the robot the policy takes over from FixStand, and the
 #    continuation of the plan trains that hand-over; half of the starts here prepare it at almost no cost ──
@@ -56,12 +85,41 @@ def apply_fixstand_starts(cfg):
     motion.start_pose_root_height = DEPLOY_STAND_PELVIS_HEIGHT
 
 
+def apply_free_arms(cfg):
+    """K2: the arm bodies are tied to the reference (tracking rewards, wrist termination) only once the robot has seen
+    this throw's ball flying, the termination ``ARM_GRACE_S`` later; the held end pose lasts ``END_HOLD_EXTRA_S``
+    longer."""
+    gate = {"free_body_names": ARM_BODY_NAMES, "ball_command_name": "ball_throw"}
+    for name in ("motion_body_pos", "motion_body_ori", "motion_body_lin_vel", "motion_body_ang_vel", "motion_hand_pos"):
+        getattr(cfg.rewards, name).params.update(gate)
+    cfg.terminations.ee_body_pos.params.update({**gate, "grace_s": ARM_GRACE_S})
+    cfg.commands.motion.end_hold_s = END_HOLD_S + END_HOLD_EXTRA_S
+
+
+def apply_soft_contact(cfg):
+    """K4: the approach reward pays for hands that move with the ball before the contact (velocity kernel 3 m/s
+    instead of 1), and ``palm_contact`` for a first palm contact in which the ball stays with the hands."""
+    cfg.rewards.ball_interception.params["std_vel"] = INTERCEPTION_STD_VEL
+    cfg.rewards.palm_contact = RewTerm(
+        func=mdp.palm_contact_velocity_match,
+        weight=PALM_CONTACT["weight"],
+        params={
+            "command_name": "ball_throw",
+            "std": PALM_CONTACT["std"],
+            "window_s": PALM_CONTACT["window_s"],
+            "asset_cfg": SceneEntityCfg("robot", body_names=HAND_BODY_NAMES),
+        },
+    )
+
+
 def apply_unified7(cfg, training: bool):
     """Switch on the work packages of the plan that are built, on a Unified config. ``training``: also those that only
     change what is trained on (clips, start poses); the play config leaves them out."""
     if training:
         apply_mirrored_clips(cfg)  # K6
         apply_fixstand_starts(cfg)  # K8
+    apply_free_arms(cfg)  # K2
+    apply_soft_contact(cfg)  # K4
     apply_contract_2(cfg, CriticV2Cfg)  # K1
 
 

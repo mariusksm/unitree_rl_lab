@@ -26,6 +26,38 @@ def _get_body_indexes(command: MotionCommand, body_names: list[str] | None) -> l
     return [i for i, name in enumerate(command.cfg.body_names) if (body_names is None) or (name in body_names)]
 
 
+def _bound_bodies(
+    env: ManagerBasedRLEnv,
+    command: MotionCommand,
+    body_indexes: list[int],
+    free_body_names: list[str] | None,
+    ball_command_name: str,
+    grace_s: float = 0.0,
+) -> torch.Tensor | None:
+    """Which tracked bodies are tied to the reference right now, per env (n, B); None: all of them, always.
+
+    The bodies of ``free_body_names`` (the arms) are tied only once a measurement of this throw's flying ball has
+    reached the robot (``BallCommand.steps_since_seen_flying``), with ``grace_s`` for more than that long. Until then
+    the reference's arms are no target: the actor sees no reference, only the ball, and before a throw nothing tells it
+    where the reference holds its arms, so it picks a ready pose of its own (K2 of the Unified-7 plan: the sixth run
+    waited with raised forearms and lost 18 % of the deterministic evaluation's episodes to the wrist termination
+    while waiting)."""
+    if not free_body_names:
+        return None
+    ball = env.command_manager.get_term(ball_command_name)
+    seen = ball.steps_since_seen_flying.float() * env.step_dt > grace_s
+    free = torch.tensor([command.cfg.body_names[i] in free_body_names for i in body_indexes], device=env.device)
+    return (~free).unsqueeze(0) | seen.unsqueeze(1)
+
+
+def _mean_over_bodies(error: torch.Tensor, bound: torch.Tensor | None) -> torch.Tensor:
+    """Mean of the per-body error (n, B) over the bodies tied to the reference (all without ``bound``); 0 if none is."""
+    if bound is None:
+        return error.mean(-1)
+    weights = bound.float()
+    return (error * weights).sum(-1) / weights.sum(-1).clamp(min=1.0)
+
+
 def motion_global_anchor_position_error_exp(env: ManagerBasedRLEnv, command_name: str, std: float) -> torch.Tensor:
     command: MotionCommand = env.command_manager.get_term(command_name)
     error = torch.sum(torch.square(command.anchor_pos_w - command.robot_anchor_pos_w), dim=-1)
@@ -39,18 +71,29 @@ def motion_global_anchor_orientation_error_exp(env: ManagerBasedRLEnv, command_n
 
 
 def motion_relative_body_position_error_exp(
-    env: ManagerBasedRLEnv, command_name: str, std: float, body_names: list[str] | None = None
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    std: float,
+    body_names: list[str] | None = None,
+    free_body_names: list[str] | None = None,
+    ball_command_name: str = "ball_throw",
 ) -> torch.Tensor:
     command: MotionCommand = env.command_manager.get_term(command_name)
     body_indexes = _get_body_indexes(command, body_names)
     error = torch.sum(
         torch.square(command.body_pos_relative_w[:, body_indexes] - command.robot_body_pos_w[:, body_indexes]), dim=-1
     )
-    return torch.exp(-error.mean(-1) / std**2)
+    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name)
+    return torch.exp(-_mean_over_bodies(error, bound) / std**2)
 
 
 def motion_relative_body_orientation_error_exp(
-    env: ManagerBasedRLEnv, command_name: str, std: float, body_names: list[str] | None = None
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    std: float,
+    body_names: list[str] | None = None,
+    free_body_names: list[str] | None = None,
+    ball_command_name: str = "ball_throw",
 ) -> torch.Tensor:
     command: MotionCommand = env.command_manager.get_term(command_name)
     body_indexes = _get_body_indexes(command, body_names)
@@ -58,29 +101,42 @@ def motion_relative_body_orientation_error_exp(
         quat_error_magnitude(command.body_quat_relative_w[:, body_indexes], command.robot_body_quat_w[:, body_indexes])
         ** 2
     )
-    return torch.exp(-error.mean(-1) / std**2)
+    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name)
+    return torch.exp(-_mean_over_bodies(error, bound) / std**2)
 
 
 def motion_global_body_linear_velocity_error_exp(
-    env: ManagerBasedRLEnv, command_name: str, std: float, body_names: list[str] | None = None
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    std: float,
+    body_names: list[str] | None = None,
+    free_body_names: list[str] | None = None,
+    ball_command_name: str = "ball_throw",
 ) -> torch.Tensor:
     command: MotionCommand = env.command_manager.get_term(command_name)
     body_indexes = _get_body_indexes(command, body_names)
     error = torch.sum(
         torch.square(command.body_lin_vel_w[:, body_indexes] - command.robot_body_lin_vel_w[:, body_indexes]), dim=-1
     )
-    return torch.exp(-error.mean(-1) / std**2)
+    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name)
+    return torch.exp(-_mean_over_bodies(error, bound) / std**2)
 
 
 def motion_global_body_angular_velocity_error_exp(
-    env: ManagerBasedRLEnv, command_name: str, std: float, body_names: list[str] | None = None
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    std: float,
+    body_names: list[str] | None = None,
+    free_body_names: list[str] | None = None,
+    ball_command_name: str = "ball_throw",
 ) -> torch.Tensor:
     command: MotionCommand = env.command_manager.get_term(command_name)
     body_indexes = _get_body_indexes(command, body_names)
     error = torch.sum(
         torch.square(command.body_ang_vel_w[:, body_indexes] - command.robot_body_ang_vel_w[:, body_indexes]), dim=-1
     )
-    return torch.exp(-error.mean(-1) / std**2)
+    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name)
+    return torch.exp(-_mean_over_bodies(error, bound) / std**2)
 
 
 def joint_target_excess(env: ManagerBasedRLEnv, action_name: str = "JointPositionAction") -> torch.Tensor:
@@ -191,6 +247,32 @@ def ball_interception_exp(
     if posture is not None:
         reward = reward * posture_quality(env, **posture)
     return reward
+
+
+def palm_contact_velocity_match(
+    env: ManagerBasedRLEnv,
+    std: float,
+    window_s: float = 0.25,
+    command_name: str = "ball_throw",
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """exp(-|v_ball - v_hands|² / std²) from the first palm contact of a throw for ``window_s`` (K4 of the Unified-7
+    plan): the ball stays with the hands in the moment that decides most lost throws.
+
+    Two thirds of the lost balls had reached a palm (per-throw evaluation of 2026-11-05), and at the first palm
+    contact the ball still moves at nearly 5 m/s relative to the hands (sixth Unified run, 2026-11-24: 4.8 m/s in the
+    median of 133 caught throws). A hand that moves with the ball at the share α of its speed lowers the rebound with
+    (1 - α)²;
+    ``ball_interception`` with its 1 m/s velocity kernel pays for that only once the ball rests. v_hands is the mean
+    velocity of the bodies in ``asset_cfg`` (both hands). Zero before the first palm contact, after the window and
+    once the ball is lost."""
+    command = env.command_manager.get_term(command_name)
+    robot: Articulation = env.scene[asset_cfg.name]
+    hands_vel = robot.data.body_lin_vel_w[:, asset_cfg.body_ids].mean(dim=1)
+    error = torch.sum(torch.square(command.ball.data.root_lin_vel_w - hands_vel), dim=-1) / std**2
+    steps = command.steps_since_palm_contact
+    active = (steps > 0) & (steps.float() * env.step_dt <= window_s + 1e-6) & ~command.throw_failed
+    return torch.exp(-error) * active.float()
 
 
 def hold_quality(env: ManagerBasedRLEnv, command_name: str = "ball_throw", posture: dict | None = None) -> torch.Tensor:

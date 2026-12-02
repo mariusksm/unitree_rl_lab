@@ -16,7 +16,7 @@ from isaaclab.assets import Articulation, RigidObject
 from isaaclab.managers import SceneEntityCfg
 
 from unitree_rl_lab.tasks.ball_catching.mdp.commands import MotionCommand
-from unitree_rl_lab.tasks.ball_catching.mdp.rewards import _get_body_indexes
+from unitree_rl_lab.tasks.ball_catching.mdp.rewards import _bound_bodies, _get_body_indexes
 
 
 def bad_anchor_pos(env: ManagerBasedRLEnv, command_name: str, threshold: float) -> torch.Tensor:
@@ -53,13 +53,26 @@ def bad_motion_body_pos(
 
 
 def bad_motion_body_pos_z_only(
-    env: ManagerBasedRLEnv, command_name: str, threshold: float, body_names: list[str] | None = None
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    threshold: float,
+    body_names: list[str] | None = None,
+    free_body_names: list[str] | None = None,
+    ball_command_name: str = "ball_throw",
+    grace_s: float = 0.0,
 ) -> torch.Tensor:
+    """A tracked body is more than ``threshold`` (m) above or below its reference. The bodies of ``free_body_names``
+    count only once the robot has seen this throw's ball flying for more than ``grace_s`` (``rewards._bound_bodies``):
+    the time the arms have to come from the robot's own ready pose to the reference."""
     command: MotionCommand = env.command_manager.get_term(command_name)
 
     body_indexes = _get_body_indexes(command, body_names)
     error = torch.abs(command.body_pos_relative_w[:, body_indexes, -1] - command.robot_body_pos_w[:, body_indexes, -1])
-    return torch.any(error > threshold, dim=-1)
+    off = error > threshold
+    bound = _bound_bodies(env, command, body_indexes, free_body_names, ball_command_name, grace_s)
+    if bound is not None:
+        off = off & bound
+    return torch.any(off, dim=-1)
 
 
 # ── Ball catching terminations ─────────────────────────────────────────
