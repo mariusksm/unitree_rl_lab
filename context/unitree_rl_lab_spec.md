@@ -83,6 +83,9 @@ scripts/
   rsl_rl/eval_catch_throws.py          Catch rate per throw type from those rows, as Markdown tables
   rsl_rl/eval_catch_all.sh             All scenarios of a checkpoint + comparison table (eval_catch_report.py)
   rsl_rl/dump_task_cfgs.py             Dump the env configs of all ball tasks to JSON and compare two dumps (refactor check)
+  rsl_rl/eval_unified7_point.sh        The evaluations of a Unified-7 checkpoint at a control point of its run (easy
+                                       and final throws, as trained, all throws beyond reach, 20 ms of action delay,
+                                       three runs under deployment conditions) and one table of them (summary.md)
   rsl_rl/check_actuator_dynamics.py    Isaac, random actions: the delay of the joint targets and the gain factor per
                                        robot (K11), and the critic's slots for them
   rsl_rl/check_out_of_play.py          Isaac, no policy (robot pinned to its reference): the throws beyond reach of
@@ -210,6 +213,8 @@ python scripts/rsl_rl/eval_catch.py --headless --task Unitree-G1-29dof-BallCatch
   --fixed_throws 1 --beyond_reach 0.3 --measured_ball --mirrored --fixstand 0.5 \
   --show_ball_before_throw 0.5 --hide_lost_ball 0.5 --after_loss_s 3 --steps 9000 --out eval/u7/all
 python scripts/rsl_rl/check_actuator_dynamics.py --headless --num_envs 64 --steps 200   # K11 without a policy
+# A control point of the Unified-7 run: eight evaluations on fixed list 1 and their table (about 25 min at 512 x 60 s)
+scripts/rsl_rl/eval_unified7_point.sh /abs/path/model_4000.pt eval/u7_4000
 ```
 
 ## 5. Data Pipeline (mocap → training clip)
@@ -927,7 +932,7 @@ At iteration 6900 falls were ≈ 3 %, drops ≈ 11 %, misses 0, and the ball end
     - **A choice for Marius before the contract freezes:** the velocity that the actor gets is the raw difference of two VICON samples (0.85 m/s of noise, decision 4, confirmed 2026-12-02). The review of K1 measured that the intercept slot then carries little until 0.2 s before the crossing, and that a fit over the last five positions in our own ball term would be ten times better (Section 6.1). Changing it later means training again.
     - **Baselines measured with the new evaluation switches** (128 robots × 30 s on fixed list 1, small samples): the sixth run catches 51.8 % in Unified's play config with the window after a loss and 47.5 % with the measured ball; it leaves the reference in 138 of 140 launched throws beyond reach; 42.4 % on mirrored clips against 46.4 % on the originals; 41.8 % from a FixStand start against 52.6 %. Advanced-E catches 87.0 %, 85.1 % with the measured ball, falls after 145 of 146 throws beyond reach (all three kinds), and falls before the launch in 92 % of the episodes whose ball is reported with the wind-up.
     - **MuJoCo pilot** (the plan's pilot 1, 2026-12-02; `analysis/2026-12-02_pilot1_mujoco/`): results in the changelog entry of 2026-12-03 and pitfall 46. Consequences: the lively ball is lost at the first contact (K4 and K9 aim at that), and the actuator dynamics moved into the main run (K11).
-    - **Evaluation still to build (K10):** action noise and a 2.5 ms physics step in `eval_catch.py`, the evaluation with a fixed action delay and gain factor, scenarios with a feint and a carried ball (the plan's pre-mortem 3), one script for the control points of the run and the acceptance suite of the plan's Section 7, MuJoCo on the same throws as Isaac. `eval_catch_paired.py` and `eval_catch_report.py` do not know the new columns and sections yet (paired rates include throws beyond reach).
+    - **Evaluation still to build (K10):** action noise and a 2.5 ms physics step in `eval_catch.py`, scenarios with a feint and a carried ball (the plan's pre-mortem 3), the acceptance suite of the plan's Section 7 with its sizes and stop rules (`eval_unified7_point.sh` covers the control points), MuJoCo on the same throws as Isaac. `eval_catch_paired.py` and `eval_catch_report.py` do not know the new columns and sections yet (paired rates include throws beyond reach).
     - **After the main run:** the mixed continuation (reference episodes and deployment episodes under one actor; the critic's `episode_kind` slot is there for it), with the anchored stages (`-Obs2`) as the fallback. The `-Obs2` stages do not have K11 yet.
     - **Deploy:** no C++ ball term exists for either contract. Contract 2 needs the flight flag (a ballistic test on the incoming positions), the intercept with drag (`drag_intercept` is about 40 lines), the measurement age, and the rules of the perception that `deploy.yaml` does not carry (coast horizon, hold unless flagged and slow, the sticky box and its bounds, the age scaling; they are in `env.yaml` and Section 6.1).
 
