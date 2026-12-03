@@ -68,7 +68,8 @@ def drag_intercept(pos_b: np.ndarray, vel_b: np.ndarray, drag_per_mass: float, c
         t = float(np.clip(t + (height - catch_height) / max(-vel_end[2], 0.5), 0.0, max_time))
     drag, _ = flight(t)
     height = pos_b[2] + vel_b[2] * t - 0.5 * 9.81 * t * t + drag[2]
-    if not (disc > 0.0 and (abs(height - catch_height) <= tolerance or t >= max_time - 1e-6)):
+    ahead = pos_b[2] >= catch_height or vel_b[2] > 0.0  # a ball below the plane that falls has passed it
+    if not (disc > 0.0 and ahead and (abs(height - catch_height) <= tolerance or t >= max_time - 1e-6)):
         return np.zeros(3)
     return np.array([pos_b[0] + vel_b[0] * t + drag[0], pos_b[1] + vel_b[1] * t + drag[1], t])
 
@@ -178,10 +179,12 @@ class Perception:
 
     def update(self, launched: bool, time_since_throw: float, ball_pos_w, ball_vel_w, root_pos_w, root_quat_w,
                in_zone: bool | None = None, flight_time: float | None = None, touching: bool = False,
-               time_to_launch: float = 0.0):
+               time_to_launch: float = 0.0, contact_run_s: float | None = None, contact_whole: bool = False):
         """``touching``: the ball was in contact with anything (robot, floor) during this control step; needed with
-        ``flight_flag`` (observation contract 2). ``time_to_launch``: seconds until the launch (0 once launched), for
-        the wind-up of a ball reported before the throw."""
+        ``flight_flag`` (observation contract 2). ``contact_run_s``: how long the contact that is still on at the end of
+        the control step has lasted within it (s, counted in physics steps), ``contact_whole``: it covered the whole
+        control step; without them a touching control step counts as a whole step of contact. ``time_to_launch``:
+        seconds until the launch (0 once launched), for the wind-up of a ball reported before the throw."""
         cfg = self.cfg
         yaw = yaw_of(root_quat_w)
         pos_b = to_yaw_frame(np.asarray(ball_pos_w) - root_pos_w, yaw)
@@ -216,9 +219,9 @@ class Perception:
         burst_length = int(self.rng.integers(1, cfg["obs_dropout_max_steps"] + 1))
         if burst_start:
             self.dropout_left = burst_length
-        if cfg.get("hide_after_catch_zone"):  # once in the box, hidden for the rest of the throw
+        if cfg.get("hide_after_catch_zone"):  # once in the box, hidden for the rest of the throw (if lost balls are)
             self.zone_latch = self.zone_latch or (in_zone and launched)
-            in_zone = self.zone_latch
+            in_zone = in_zone or (self.zone_latch and self.hide_lost)
         occluded = self.dropout_left > 0 or (self.hide_in_zone and in_zone)
         self.dropout_left = max(self.dropout_left - 1, 0)
         self.index = (self.index + 1) % len(self.meas_valid)
@@ -226,7 +229,9 @@ class Perception:
         self.meas_valid[self.index] = detected and not occluded
         self.meas_flying[self.index] = flying
         if self.contract_2:
-            self.meas_ballistic[self.index] = self._flight_flag(launched, touching, detected)
+            if contact_run_s is None:
+                contact_run_s, contact_whole = (self.step_dt if touching else 0.0), bool(touching)
+            self.meas_ballistic[self.index] = self._flight_flag(launched, touching, detected, contact_run_s, contact_whole)
 
         # what reaches the robot: the measurement of ``delay`` steps ago, noisy and biased
         read = (self.index - self.delay) % len(self.meas_valid)
@@ -246,7 +251,10 @@ class Perception:
                 self.gate_decided = True
                 center = cfg.get("gate_center") or (0.3, 0.0)
                 heights = cfg.get("gate_height_range") or (-0.05, 0.6)
-                miss = closest_catchable_approach(meas_pos, meas_vel, center, heights, cfg["gate_drag_per_mass"])
+                gate_vel = meas_vel
+                if cfg.get("obs_vel_fd_dt") is not None:  # the gate fits the detection window (BallCommand)
+                    gate_vel = self.meas_vel[read] + self.rng.normal(0.0, 1.0, 3) * cfg["obs_vel_noise_std"]
+                miss = closest_catchable_approach(meas_pos, gate_vel, center, heights, cfg["gate_drag_per_mass"])
                 self.gated = miss > cfg["gate_max_deviation"]
             valid = valid and not self.gated
 
@@ -255,6 +263,9 @@ class Perception:
         coast_t = self.steps_since_measurement * self.step_dt
         coast_pos = self.last_pos + self.last_vel * coast_t + 0.5 * GRAVITY * coast_t**2
         coast_vel = self.last_vel + GRAVITY * coast_t
+        slow = float(np.linalg.norm(self.last_vel)) < cfg.get("coast_hold_max_speed", 3.0)
+        if cfg.get("coast_only_in_flight") and not self.flag_now and slow:
+            coast_pos, coast_vel = self.last_pos, self.last_vel  # slow and not flagged as flying: the last value stands
         if valid:
             self.last_pos, self.last_vel = meas_pos, meas_vel
 
@@ -286,13 +297,16 @@ class Perception:
 
         return to_frame(point), to_frame(velocity)
 
-    def _flight_flag(self, launched: bool, touching: bool, detected: bool) -> bool:
+    def _flight_flag(self, launched: bool, touching: bool, detected: bool, contact_run_s: float,
+                     contact_whole: bool) -> bool:
         """What the pipeline says about this step's measurement (``BallCommand._update_flight_flag``): in free flight
-        once the launched ball has touched nothing for the detection delay, no longer once it has been in contact for
-        the end delay; wrong for the whole throw in the share ``flight_flag_error_prob``."""
+        once the launched ball has touched nothing for the detection delay, no longer once it has been in contact
+        without a break for the end delay (counted in physics steps: a bounce is shorter); wrong for the whole throw
+        in the share ``flight_flag_error_prob``."""
         self.airborne = launched and not touching
         self.airborne_time = self.airborne_time + self.step_dt if self.airborne else 0.0
-        self.contact_time = self.contact_time + self.step_dt if (launched and touching) else 0.0
+        contact = self.contact_time + contact_run_s if contact_whole else contact_run_s
+        self.contact_time = contact if launched else 0.0
         # (Isaac sums the step in float32: a delay that is an exact multiple of the step can fall on the other side)
         begins = self.airborne_time >= self.detection_delay
         ends = self.contact_time >= self.flight_end_delay or not launched

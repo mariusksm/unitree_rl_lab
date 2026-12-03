@@ -62,6 +62,7 @@ PERCEPTION_KEYS = (
     "obs_dropout_prob", "obs_dropout_max_steps", "hide_in_catch_zone_prob", "max_coast_steps",
     "catch_zone_x", "catch_zone_y", "catch_zone_z",
     "flight_flag", "flight_end_delay_range", "flight_flag_error_prob", "obs_vel_fd_dt", "hide_after_catch_zone",
+    "coast_only_in_flight", "coast_hold_max_speed",
     "show_parked_ball_prob", "parked_ball_sway", "parked_ball_sway_freq_range", "windup_paths", "report_through_release",
 )
 
@@ -109,7 +110,8 @@ def main():
 
     zero = torch.zeros(ue.num_envs, ue.action_manager.total_action_dim, device=ue.device)
     rec = {k: [] for k in ("reset", "root_pos", "root_quat", "ball_pos", "ball_vel", "launched", "time_since_throw",
-                           "in_zone", "obs_delay", "airborne", "time_to_launch", "windup_index", "windup_scale",
+                           "in_zone", "obs_delay", "airborne", "contact_run", "contact_whole", "time_to_launch", "windup_index",
+                           "windup_scale",
                            "windup_dir", *ball_terms)}
     for _ in range(args_cli.steps):
         obs, _, terminated, truncated, _ = env.step(zero)
@@ -124,6 +126,8 @@ def main():
         rec["in_zone"].append(command._in_zone.cpu().numpy())
         rec["obs_delay"].append(command._obs_delay.cpu().numpy())
         rec["airborne"].append(command.airborne.cpu().numpy())  # contract 2: launched and touching nothing
+        rec["contact_run"].append(command._contact_run_s.cpu().numpy())  # the contact on at the end of the step (s)
+        rec["contact_whole"].append(command._contact_whole.cpu().numpy())
         rec["time_to_launch"].append(command.time_to_launch.cpu().numpy())
         rec["windup_index"].append(command._windup_index.cpu().numpy())  # what each throw drew for its wind-up
         rec["windup_scale"].append(command._windup_scale.cpu().numpy())

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Literal
 
 import isaaclab.utils.math as math_utils
 from isaaclab.assets import Articulation
+from isaaclab.actuators import ImplicitActuator
 from isaaclab.envs.mdp.events import _randomize_prop_by_op, push_by_setting_velocity
 from isaaclab.managers import SceneEntityCfg
 
@@ -233,3 +234,32 @@ def randomize_rigid_body_com(
 
     # Set the new coms
     asset.root_physx_view.set_coms(coms, env_ids)
+
+
+def randomize_actuator_gain_scale(
+    env: ManagerBasedEnv,
+    env_ids: torch.Tensor | None,
+    scale_range: tuple[float, float],
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+):
+    """Scale the stiffness and damping of all joints of a robot by one factor drawn per robot from ``scale_range``
+    (K11 of the Unified-7 plan: the real drives do not have exactly the gains of the model; in MuJoCo gains 20 %
+    softer cost Advanced-E's actor 8 points of catch rate). The factor is kept in ``env._actuator_gain_scale`` for the
+    critic's ``privileged_params``. The action scale stays the nominal one."""
+    asset = env.scene[asset_cfg.name]
+    if env_ids is None:
+        env_ids = torch.arange(env.scene.num_envs, device=asset.device)
+    scale = torch.empty(len(env_ids), 1, device=asset.device).uniform_(*scale_range)
+    if not hasattr(env, "_actuator_gain_scale"):
+        env._actuator_gain_scale = torch.ones(env.scene.num_envs, device=asset.device)
+    env._actuator_gain_scale[env_ids] = scale[:, 0]
+    for actuator in asset.actuators.values():
+        joints = actuator.joint_indices
+        stiffness = asset.data.default_joint_stiffness[env_ids][:, joints] * scale
+        damping = asset.data.default_joint_damping[env_ids][:, joints] * scale
+        actuator.stiffness[env_ids] = stiffness
+        actuator.damping[env_ids] = damping
+        if isinstance(actuator, ImplicitActuator):  # PhysX does the PD: its drive gains have to follow
+            asset.write_joint_stiffness_to_sim(stiffness, joint_ids=joints, env_ids=env_ids)
+            asset.write_joint_damping_to_sim(damping, joint_ids=joints, env_ids=env_ids)
+

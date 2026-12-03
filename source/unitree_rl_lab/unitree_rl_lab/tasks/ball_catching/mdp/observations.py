@@ -288,7 +288,8 @@ def palm_forces(
     by ``scale_n`` and clamped to ``max_value`` (the ball weighs 1.1 N; the sixth Unified run held it with about 6 N
     per palm). Returns (num_envs, 2)."""
     command = env.command_manager.get_term(command_name)
-    return (command.palm_forces / scale_n).clamp(max=max_value)
+    # only once the throw is launched: right after a reset the sensor may still hold the contact of the episode before
+    return (command.palm_forces / scale_n).clamp(max=max_value) * command.launched.unsqueeze(1).float()
 
 
 def episode_kind(env: ManagerBasedEnv, value: float = 0.0) -> torch.Tensor:
@@ -324,8 +325,8 @@ def privileged_params(
 
     0 ball restitution, 1 ball friction, 2 ball mass, 3 drag per mass of this throw, 4 restitution and 5 friction of
     the hands (means over the shapes of both rubber hands), 6 friction of the feet, 7 latency of this throw's
-    measurements (steps), 8-11 reserved (zero). The reserve is for values a later stage randomizes (action delay,
-    gains): the mixed continuation resumes the critic, so its input cannot grow then.
+    measurements (steps), 8 action delay of this episode and 9 the robot's gain factor (K11, zero where a task does
+    not randomize them), 10-11 reserved (zero): the mixed continuation resumes the critic, so its input cannot grow.
 
     The materials and masses are startup randomizations, read from PhysX. They are kept from the first control step on:
     the observation manager calls every term once while it is set up, before the startup events have run.
@@ -339,7 +340,7 @@ def privileged_params(
         hands = _material_means(command.robot, list(hand_body_names)).to(env.device).float()
         feet = _material_means(command.robot, list(foot_body_names)).to(env.device).float()
         static = torch.zeros(env.num_envs, PRIVILEGED_PARAMS_DIM, device=env.device)
-        static[:, 0] = (ball[:, 2] - 0.6) / 0.4  # ball restitution 0.2-1.0 (Unified 7; 0.2-0.6 before)
+        static[:, 0] = (ball[:, 2] - 0.6) / 0.4  # ball restitution 0.5-1.0 in Unified 7 (-0.25 to 1), 0.2-0.6 before
         static[:, 1] = (ball[:, 0] - 0.55) / 0.25  # ball friction 0.3-0.8
         static[:, 2] = (mass - 0.112) / 0.015
         static[:, 4] = (hands[:, 2] - 0.25) / 0.25  # the randomization draws 0-0.5 per shape
@@ -350,6 +351,14 @@ def privileged_params(
     out = static.clone()
     out[:, 3] = (command._drag_coeff / mass - 0.037) / 0.012  # 0.025-0.049 1/m over drag coefficient and mass
     out[:, 7] = command._obs_delay.float() / max(int(command._meas_valid.shape[1]) - 1, 1)
+    # actuator dynamics (K11), zero where a task does not randomize them
+    action_term = env.action_manager.get_term(env.action_manager.active_terms[0])
+    longest = int(getattr(action_term.cfg, "delay_steps_range", (0, 0))[1])
+    if longest > 0:
+        out[:, 8] = action_term.delay_steps.float() / (0.5 * longest) - 1.0
+    gain_scale = getattr(env, "_actuator_gain_scale", None)
+    if gain_scale is not None:
+        out[:, 9] = (gain_scale - 1.0) / 0.2
     return out
 
 

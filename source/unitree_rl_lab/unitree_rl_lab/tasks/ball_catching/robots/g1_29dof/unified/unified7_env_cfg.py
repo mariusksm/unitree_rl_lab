@@ -19,6 +19,7 @@ which the pilot of 2026-11-24 trained), so each can be checked and switched off 
 - **K8** half of the cycles start in the FixStand pose of the deploy FSM instead of the reference's pose (training
   only).
 - **K9** a livelier ball: rebound at low speeds, restitution drawn up to 1.0 (training only).
+- **K11** actuator dynamics: joint targets that arrive 0-20 ms late and gains scaled by 0.8-1.2 (training only).
 
 The play config keeps what an evaluation needs to compare with the pilot and the runs before: the clips, start
 poses and ball of the first config. It gets the packages that define the task itself (contract, terminations).
@@ -155,6 +156,16 @@ class Unified7CurriculumCfg:
     out_of_play = CurrTerm(func=mdp.out_of_play_monitor, params={"command_name": "ball_throw"})
 
 
+# ── K11: actuator dynamics. The plan left them to the continuation unless its pilot showed a need (Section 5.3: more
+#    than 5 points lost at 20 ms). It did: in MuJoCo, Advanced-E's actor loses 37 points of catch rate with the measured
+#    ball when its joint targets arrive 20 ms late (7 at 10 ms; 21 with the dead ball), falls while standing at 40 ms,
+#    and loses 8 points with gains 20 % softer (10 % either way: within 2). In Isaac the same actor loses 6 points at
+#    10 ms, 24 at 20 ms, and 19 with gains 20 % softer (2 with 20 % stiffer). So every episode draws a delay of 0-4
+#    physics steps (0-20 ms) for the joint targets, and every robot one factor for all its gains. The plan named
+#    +-10 % for the gains; the range is +-20 %, what its acceptance asks the robot to stand ──
+ACTION_DELAY_STEPS = (0, 4)
+GAIN_SCALE_RANGE = (0.8, 1.2)
+
 # ── K8: share of the cycles that start in the FixStand pose. On the robot the policy takes over from FixStand, and the
 #    continuation of the plan trains that hand-over; half of the starts here prepare it at almost no cost ──
 FIXSTAND_START_PROB = 0.5
@@ -189,6 +200,17 @@ def apply_loss_at_cycle_start(cfg):
     cfg.commands.motion.start_bin_lost_command = "ball_throw"
     # pushes at full strength once the ball is out of play (lost, or a throw beyond reach), as while waiting
     cfg.events.push_robot.params["full_when_out_of_play"] = True
+
+
+def apply_actuator_dynamics(cfg):
+    """K11: the joint targets reach the actuators 0-20 ms late (drawn per episode), and each robot's gains are scaled
+    by one factor (drawn once); the critic gets both (``privileged_params``), the actor neither."""
+    cfg.actions.JointPositionAction.delay_steps_range = ACTION_DELAY_STEPS
+    cfg.events.actuator_gains = EventTerm(
+        func=mdp.randomize_actuator_gain_scale,
+        mode="startup",
+        params={"scale_range": GAIN_SCALE_RANGE, "asset_cfg": SceneEntityCfg("robot")},
+    )
 
 
 def apply_fixstand_starts(cfg):
@@ -300,6 +322,7 @@ def apply_unified7(cfg, training: bool):
         apply_mirrored_clips(cfg)  # K6
         apply_fixstand_starts(cfg)  # K8
         apply_lively_ball(cfg)  # K9
+        apply_actuator_dynamics(cfg)  # K11
     apply_free_arms(cfg)  # K2
     apply_ball_out_of_play(cfg, training)  # K3
     apply_soft_contact(cfg)  # K4

@@ -35,6 +35,20 @@ python sim2sim/tools/export_onnx.py /abs/path/model_3000.pt --out policy
 
 Episodes as in the Advanced tasks (formerly Phase 2): throw sampled from `commands.ball_throw` of the run's `env.yaml` (`ball.Throw`), parked until the wait (`--wait`, log-uniform 0.5–8 s) is over, launched with the drag-compensated velocity, air drag every control step, VICON model, catch check (`ball.CatchState`) and the Phase 2 terminations. MuJoCo's contacts spring at every speed while PhysX's restitution only acts above its bounce threshold; with a damping ratio that matches Isaac's free bounce (0.4) a ball wedged between forearms and belly is shot out, so the default is 0.7 (drop bounce e = 0.14, `--drop_test`). 2026-10-29 with `model_4500.pt` of the third Unified run: 23 % caught (Isaac 44 %).
 
+**A ball that bounces needs a 1 ms physics step** (pilot of 2026-12-02, `analysis/2026-12-02_pilot1_mujoco/` outside the repository). At the default 5 ms no ball with a plausible contact time is integrated cleanly: the default ball's bounce scatters between 0.07 and 0.54 with the moment of the impact, and the damping ratio 0.4 used on 2026-10-29 gains energy in 21 of 48 impacts, so the 44–54 % caught with it were an artefact of the step. Since then:
+
+```bash
+# the measured ball (restitution 0.6 at 4.5 m/s): explicit spring and damper, 1 ms step; check a setting first
+~/envs/sim2sim/bin/python sim2sim/run.py ... --physics_dt 0.001 --ball_stiffness 10000 --ball_damping 11.7 --drop_test
+~/envs/sim2sim/bin/python sim2sim/run.py ... --physics_dt 0.001 --ball_stiffness 10000 --ball_damping 11.7 --throws 1000 \
+    --seed_per_throw --threads 1 --out throws.json [--action_delay_ms 20] [--gain_scale 0.8] [--first_throw 250]
+```
+
+- `--physics_dt` (must divide 20 ms; the policy stays at 50 Hz), `--ball_timeconst`, `--ball_stiffness` / `--ball_damping` (N/m and N·s/m against a fixed surface: the stiffness sets the contact time, the damping the bounce; 25.7 / 11.7 / 7.9 N·s/m give a bounce of 0.34 / 0.6 / 0.69 at 10 000 N/m). `--drop_test` reports the bounce at 0.5–5 m/s at the step and at half the step, the contact time and any energy gain.
+- `--action_delay_ms` (the joint targets reach the actuators that much later, rounded to physics steps) and `--gain_scale` (stiffness and damping of all joints).
+- `--seed_per_throw` seeds every throw on its own, so that two settings see the same throws (with one random stream they differ from the second throw on); `--first_throw` splits a list over processes, `--out` writes per-throw records, `--threads 1` keeps a run on one core.
+- Result with the final actors of Advanced-E and -S on 1000 paired throws: 97.5 / 97.0 % caught with the default ball, 84.0 / 82.7 % with a bounce of 0.6, 62.4 / 65.5 % with 0.7; E with 0.6 and 20 ms delay 46.9 %, with gains × 0.8 75.7 %.
+
 ## Ball observations
 
 `ball.py` is the numpy port of the VICON model of `BallCommand` (detection delay, latency, per-throw bias, noise, dropout bursts, occlusion in the catch box, ballistic coasting) and of the actor terms `ball_state`, `ball_visible` and `ball_intercept`; its parameters are those of `commands.ball_throw` in the run's `params/env.yaml`. `tools/record_ball_obs.py` (Isaac) records the true states and the actor's ball terms with a deterministic VICON model, `tools/check_ball_obs.py` replays the states through the port and compares:

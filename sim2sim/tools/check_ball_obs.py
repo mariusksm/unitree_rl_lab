@@ -56,9 +56,12 @@ def main():
             zone_mismatch += perception.in_zone(ball_pos, root_pos, root_quat) != bool(d["in_zone"][t, e])
             launched = bool(d["launched"][t, e])
             touching = launched and not bool(d["airborne"][t, e]) if contract_2 else False
+            contact = {}
+            if contract_2 and "contact_run" in d:  # recordings since the contact is counted in physics steps
+                contact = {"contact_run_s": float(d["contact_run"][t, e]), "contact_whole": bool(d["contact_whole"][t, e])}
             perception.update(
                 launched, float(d["time_since_throw"][t, e]), ball_pos, ball_vel, root_pos, root_quat, touching=touching,
-                time_to_launch=float(d["time_to_launch"][t, e]) if has_windup else 0.0,
+                time_to_launch=float(d["time_to_launch"][t, e]) if has_windup else 0.0, **contact,
             )
             terms = perception.actor_terms()
             for name in names:

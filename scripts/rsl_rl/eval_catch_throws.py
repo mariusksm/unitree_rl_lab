@@ -17,6 +17,13 @@ table per file says how the throws of each bin ended: caught, ball lost without 
 bodies of the ball's contact sensor), after touching them, after lying on a palm, after being held (before or after the
 confirmation), fall. Throws without a launch (a fall while waiting) are in no bin. With about 3000 throws per file a bin
 of 300 throws has a standard error of about two points on its catch rate.
+
+Records since 2026-12-02 (``eval_catch.py --beyond_reach``, ``--mirrored``, ``--fixstand``; older records load as
+before and leave these tables empty): a throw aimed beyond reach (column ``beyond_reach``: ``lateral``, ``short``,
+``over``) is not in play. Such throws are left out of the first line and of every table but the last one, which has
+them by kind (with ``--detail``: never touched, touched, ...). Further tables: whether the clip of the cycle was a
+mirrored copy and whether the cycle started in the FixStand pose (both Unified), and the largest share of its torque
+limit at which an arm joint worked while the robot waited for the throw (``wait_arm_torque_max``).
 """
 
 import csv
@@ -28,13 +35,20 @@ AD_RANGES = {"aim_fwd_m": (0.15, 0.40), "aim_lat_m": (-0.10, 0.17), "aim_h_m": (
 AD_TOL = {"aim_fwd_m": 0.03, "aim_lat_m": 0.03, "aim_h_m": 0.01, "apex_h_m": 0.01}
 LOSSES = ("ball_dropped", "ball_missed")
 FALLS = ("bad_orientation", "base_height")
-TEXT_COLUMNS = ("outcome", "lost_as", "post_loss_end")
+TEXT_COLUMNS = ("outcome", "lost_as", "post_loss_end", "beyond_reach")
+BEYOND_KINDS = ("lateral", "short", "over")  # values of the column beyond_reach (empty: a throw in play)
+BEYOND_SPLIT = "throws beyond reach, by kind (--beyond_reach; not in play, so in no other table)"
 
 
 def load(path: str) -> list[dict]:
     with open(path) as f:
         return [{k: (v if k in TEXT_COLUMNS else (float(v) if v != "" else None)) for k, v in row.items()}
                 for row in csv.DictReader(f)]
+
+
+def in_play(row: dict) -> bool:
+    """A throw to catch: not one aimed beyond reach (records from before 2026-12-02 have no such column)."""
+    return not row.get("beyond_reach")
 
 
 def end(row: dict) -> str:
@@ -119,6 +133,16 @@ SPLITS = [
     ("robot turned while waiting (deg, either way)", ranges("turn_wait_deg", [0, 10, 30, INF], "", True)),
     ("within the throw ranges of Advanced-A to -D",
      [("yes", lambda r: r["launched"] and inside_ad(r)), ("no", lambda r: r["launched"] and not inside_ad(r))]),
+    ("Unified: the clip of the cycle is a mirrored copy (--mirrored)", values("mirrored", {0: "no", 1: "yes"})),
+    ("Unified: the cycle started in the FixStand pose (--fixstand)", values("fixstand_start", {0: "no", 1: "yes"})),
+    ("contract 2: the flight flag of the throw", values("flag_mode", {0: "as assumed", 1: "every reported ball flies",
+                                                                       2: "never flagged"})),
+    ("delay of the joint targets in the episode (physics steps of 5 ms; --action_delay_steps)",
+     values("action_delay_steps", {k: str(k) for k in range(5)})),
+    ("gain factor of the robot (--gain_scale)", ranges("gain_scale", [0, 0.85, 0.95, 1.05, 1.15, INF])),
+    ("largest arm torque while waiting for the throw (share of the joint's torque limit)",
+     ranges("wait_arm_torque_max", [0, 0.3, 0.45, 0.6, 0.8, INF])),
+    (BEYOND_SPLIT, [(kind, lambda r, kind=kind: r.get("beyond_reach") == kind) for kind in BEYOND_KINDS]),
 ]
 ENDS = ("caught", "never_touched", "touched", "palm", "held", "fell")
 
@@ -135,27 +159,31 @@ def main():
         sys.exit(__doc__)
     data = {label: load(path) for label, path in files}
     for label, rows in data.items():
-        launched = [r for r in rows if r["launched"]]
-        caught = sum(end(r) == "caught" for r in rows)
-        print(f"{label}: {len(rows)} throws with an outcome, {len(launched)} launched, caught {pct(caught, len(rows))}")
+        play = [r for r in rows if in_play(r)]
+        launched = [r for r in play if r["launched"]]
+        caught = sum(end(r) == "caught" for r in play)
+        print(f"{label}: {len(play)} throws with an outcome, {len(launched)} launched, caught {pct(caught, len(play))}"
+              + (f"; {len(rows) - len(play)} more throws beyond reach (last table)" if len(play) < len(rows) else ""))
     for title, bins in SPLITS:
+        # the launched throws a table is about: those in play, or (last table) those beyond reach
+        pools = [[r for r in rows if r["launched"] and (title == BEYOND_SPLIT or in_play(r))] for rows in data.values()]
         print(f"\n### {title}\n")
         print("| bin | " + " | ".join(f"{label}: throws, caught" for label in data) + " |")
         print("|---|" + "---|" * len(data))
         for name, pred in bins:
             cells = []
-            for rows in data.values():
-                sel = [r for r in rows if r["launched"] and pred(r)]
+            for pool in pools:
+                sel = [r for r in pool if pred(r)]
                 cells.append(f"{len(sel)}, {pct(sum(end(r) == 'caught' for r in sel), len(sel))}" if sel else "–")
             if any(c != "–" for c in cells):
                 print(f"| {name} | " + " | ".join(cells) + " |")
         if detail:
-            for label, rows in data.items():
+            for label, pool in zip(data, pools):
                 print(f"\n{label}: how the throws ended\n")
                 print("| bin | throws | " + " | ".join(ENDS) + " |")
                 print("|---|---|" + "---|" * len(ENDS))
                 for name, pred in bins:
-                    sel = [r for r in rows if r["launched"] and pred(r)]
+                    sel = [r for r in pool if pred(r)]
                     if sel:
                         print(f"| {name} | {len(sel)} | "
                               + " | ".join(pct(sum(end(r) == e for r in sel), len(sel)) for e in ENDS) + " |")

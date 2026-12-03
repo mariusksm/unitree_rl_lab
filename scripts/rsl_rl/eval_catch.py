@@ -76,6 +76,68 @@ quantity ``ee_body_pos`` ends at 0.3 m); the startup randomization of the robot 
 ``foot_friction``). The ball-hand contact uses the mean of the ball's and the hand's restitution (combine mode average).
 The report summarizes them as ``first_palm_contact`` (caught against lost) and ``waiting_hands``.
 
+What Unified 7 trains on and its play config leaves out, so that old and new checkpoints stay comparable, comes as
+options (since 2026-12-02, all off by default):
+
+``--beyond_reach SHARE`` aims that share of the throws beyond reach (the flag alone: all throws), in the three kinds of
+the training (``BallCommandCfg.unreachable_kinds``, one drawn per such throw): ``lateral`` (0.7-1.0 m to either side of
+the root), ``short`` (the ball meets the floor 0.6-1.2 m in front of the robot) and ``over`` (it passes over the head
+and comes down behind the robot). Such a throw is not in play (``unreachable_not_in_play``: it cannot be held or
+confirmed), and in Unified the reference keeps standing in its cycle (``unreachable_reference_stands``). The training's
+truncation ``ball_let_go`` is not used: a lost ball ends the episode as in every evaluation, at once or after the window
+of ``--after_loss_s``. The per-throw column ``beyond_reach`` holds the kind (empty: a throw in play). Everything the
+report counts per throw (``throws``, ``outcomes_pct`` and with it the catch rate, held and confirmed catches, the drift
+after the launch, lost balls by how far they got, pushes, gate, the window after a loss, the ball before the throw, the
+first palm contact and the splits below) then covers the throws in play only. The throws beyond reach have the section
+``beyond_reach``, all together and per kind: their number, how many were launched and, of the launched ones, how many
+ended by a fall or by leaving the reference (Unified's tracking terminations; both also in the window after the loss),
+how many touched arms or torso, their outcomes and, with ``--after_loss_s``, the window after the loss as in
+``after_loss``. The statistics per control step (feet, stances, posture, joints, torques) and what is measured up to
+the launch (drift, turn and time of the wait, the hands and the arm torque while waiting) cover all throws. With
+``--fixed_throws`` the kinds are part of the list (a list with throws beyond reach differs from one without them, also
+in its throws in play).
+
+``--measured_ball`` evaluates with the ball and the floor of the training, from the drop measurement of the real ball
+(2026-12-02): the ball's restitution drawn from 0.5-1.0 instead of 0.2-0.6 and rebound from 0.1 m/s on
+(``unified7_env_cfg.apply_lively_ball``), a floor with restitution 0.8 and the feet's shapes without restitution in an
+event of their own (``apply_bouncing_floor``; it takes over the robot friction of the scenario). On such a floor a fast
+ball is below the 0.1 m of ``ball_dropped`` for less than a control step, so the height at the control steps can miss
+that it met the floor. Whenever the floor of the config has a restitution, the evaluation therefore follows the
+project's rule that a ball which has met the floor ends its attempt, as the command implements it
+(``BallCommandCfg.track_loss`` with ``floor_ends_throw``): the command marks the loss also when the ball bounced off the
+floor between two control steps, and a lost throw can no longer be held, confirmed or completed. The termination
+``ball_dropped`` then also fires on that mark (one control step after the bounce), the window of ``--after_loss_s``
+starts at it, and contacts with arms, palms and torso count for a throw only until it (``touched``, ``palm``,
+``both_palms``, the first palm contact). ``floor_rule`` in the report says whether the evaluation followed the rule
+(the command's own ``floor_ends_throw`` does nothing without ``track_loss``, which the play configs leave off).
+
+``--mirrored`` (Unified) doubles the reference clips with their left-right mirrored copies
+(``unified7_env_cfg.apply_mirrored_clips``). Column ``mirrored`` (1: the clip of the cycle is a mirrored copy); report
+section ``mirrored_clips`` for the original and the mirrored clips: caught, ended before the launch, ended after it
+(% of the group's throws in play, the last two by outcome), and how far the robot turned while waiting (the median of
+the signed turn, positive to the left, and of its absolute value). ``--fixstand SHARE`` (Unified; the flag alone: all)
+starts that share of the reference cycles in the FixStand pose of the deploy FSM instead of the reference's pose
+(``apply_fixstand_starts``, ``MotionCommandCfg.start_pose_prob``). Column ``fixstand_start``; report section
+``fixstand_starts`` with the same outcome split for both kinds of start. Both columns are empty in the Advanced tasks;
+with ``--fixed_throws`` the clip and the kind of start are drawn with the cycle and so belong to the list.
+``--windup`` lets a ball that is reported before its throw (``--show_ball_before_throw``) follow a recorded wind-up of
+the thrower and stay reported through the release (``BallCommandCfg.windup_paths``, ``report_through_release``, as
+``sim2sim/tools/record_ball_obs.py --windup``); Unified 7's configs have that already.
+
+Arm torque while waiting, a must-criterion of the Unified-7 plan (while the robot waits for the throw, no arm joint may
+work above 60 % of its torque limit in more than 0.5 % of the control steps): report section ``waiting_arm_torque``
+with the share of the waiting steps in which any of the 14 arm joints (shoulders, elbows, wrists) is above 60 %, the
+same per joint (joints above zero only), and the 99.5th percentile and the maximum of the largest ratio of a step;
+per-throw column ``wait_arm_torque_max`` (the largest ratio during the throw's wait). Applied torques against the
+effort limits and the waiting steps of ``torque_saturation`` (not launched yet, without the first 0.3 s after a reset
+or a new reference cycle).
+
+Actuator dynamics (K11 of the Unified-7 plan; play configs have none): ``--action_delay_steps N`` lets the joint
+targets reach the drives N physics steps (5 ms each) late, ``--action_delay_steps LOW HIGH`` draws the delay per
+episode; ``--gain_scale S`` scales stiffness and damping of all joints, ``--gain_scale LOW HIGH`` draws one factor per
+robot. Per-throw columns ``action_delay_steps`` and ``gain_scale``. With contract 2 the column ``flag_mode`` says how
+the flight flag of the throw behaved (0 as assumed, 1 every reported ball counts as flying, 2 none does).
+
 The runner is built for inference only (``cli_args.for_inference``): AnchoredPPO's masked anchor, which needs ball
 indices that only ``train.py`` fills in, is switched off, so Advanced-S and the chain-v2 tasks can be evaluated too.
 
@@ -151,6 +213,29 @@ parser.add_argument("--fixed_throws", type=int, default=None, metavar="SEED",
 parser.add_argument("--gate_deviation", type=float, default=None,
                     help="Catchability gate: a throw predicted from its first measurement to come no closer than this "
                          "(m) to the catch point at a catchable height is never reported to the robot.")
+parser.add_argument("--beyond_reach", type=float, nargs="?", const=1.0, default=None, metavar="SHARE",
+                    help="Aim the throws beyond reach as Unified 7 trains them (to the side, short, over the head; not "
+                         "in play, in Unified with the reference standing); with SHARE only that share of the throws "
+                         "(column beyond_reach).")
+parser.add_argument("--measured_ball", action="store_true", default=False,
+                    help="The ball and the floor Unified 7 trains on (drop measurement of the real ball): ball "
+                         "restitution 0.5-1.0, rebound from 0.1 m/s on, a floor the ball bounces on; a ball that has "
+                         "met the floor then ends its attempt.")
+parser.add_argument("--mirrored", action="store_true", default=False,
+                    help="Unified: the reference clips also left-right mirrored, as Unified 7 trains them (column "
+                         "mirrored).")
+parser.add_argument("--fixstand", type=float, nargs="?", const=1.0, default=None, metavar="SHARE",
+                    help="Unified: start the reference cycles in the FixStand pose of the deploy FSM instead of the "
+                         "reference's pose; with SHARE only that share of the cycles (column fixstand_start).")
+parser.add_argument("--windup", action="store_true", default=False,
+                    help="A ball reported before its throw (--show_ball_before_throw) follows a recorded wind-up of "
+                         "the thrower and stays reported through the release.")
+parser.add_argument("--action_delay_steps", type=int, nargs="+", default=None, metavar="N",
+                    help="The joint targets reach the drives N physics steps late (5 ms each); two values: drawn per "
+                         "episode from that range, as Unified 7 trains 0 4 (column action_delay_steps).")
+parser.add_argument("--gain_scale", type=float, nargs="+", default=None, metavar="S",
+                    help="Stiffness and damping of all joints times S; two values: one factor per robot from that "
+                         "range, as Unified 7 trains 0.8 1.2 (column gain_scale).")
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -160,6 +245,19 @@ if args_cli.video:
 if "Unified" in args_cli.task and args_cli.scenario in ("lateral", "arcs", "unreachable"):
     print(f"[eval] scenario '{args_cli.scenario}' does not apply to {args_cli.task}: its throws follow the reference "
           "clip (launch time and aim from the recording)", flush=True)
+    sys.exit(2)
+if "Unified" not in args_cli.task and (args_cli.mirrored or args_cli.fixstand is not None):
+    print(f"[eval] --mirrored and --fixstand do not apply to {args_cli.task}: they change the reference cycles of the "
+          "Unified tasks", flush=True)
+    sys.exit(2)
+for _option in ("beyond_reach", "fixstand"):
+    _share = getattr(args_cli, _option)
+    if _share is not None and not 0.0 <= _share <= 1.0:
+        print(f"[eval] --{_option} takes a share between 0 and 1, not {_share}", flush=True)
+        sys.exit(2)
+if args_cli.windup and not args_cli.show_ball_before_throw:
+    print("[eval] --windup needs --show_ball_before_throw: only a ball that is reported before its throw has a "
+          "wind-up", flush=True)
     sys.exit(2)
 
 cli_args.add_setup_workaround(args_cli)  # one tasking thread: random heap corruption while the scene is built
@@ -179,6 +277,7 @@ from isaaclab.utils.math import euler_xyz_from_quat, quat_apply, quat_apply_inve
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 
 import unitree_rl_lab.tasks  # noqa: F401
+from unitree_rl_lab.tasks.ball_catching import motion_data
 from unitree_rl_lab.tasks.ball_catching.mdp.curriculums import _lerp
 from unitree_rl_lab.tasks.ball_catching.mdp.rewards import posture_quality
 from unitree_rl_lab.utils.parser_cfg import parse_env_cfg
@@ -232,6 +331,119 @@ def apply_scenario(env_cfg, name: str):
         env_cfg.commands.ball_throw.target_lateral_range_hard = None
 
 
+def unified7_cfg():
+    """The config module of Unified 7, whose ``apply_*`` functions and constants the options below reuse. Imported on
+    first use: it builds the Unified configs (catch data of the clips, a few seconds), which an evaluation of an
+    Advanced task without these options does not need."""
+    from unitree_rl_lab.tasks.ball_catching.robots.g1_29dof.unified import unified7_env_cfg
+
+    return unified7_env_cfg
+
+
+def apply_beyond_reach(env_cfg, share: float, synced: bool):
+    """``--beyond_reach``: ``share`` of the throws aimed beyond reach, with the fields and values that
+    ``unified7_env_cfg.apply_throws_beyond_reach`` sets for the training: its three kinds, not in play, in Unified the
+    reference standing. That function itself is not called, because it also adds the training's truncation
+    ``ball_let_go`` (3 s after the loss of such a throw, or at its clip end). The evaluation ends a lost ball in its own
+    two ways, for throws in play and beyond reach alike: at once by the tasks' ``ball_dropped`` / ``ball_missed``, or
+    after the window of ``--after_loss_s`` with its clip-end rule and its record of how the window ended.
+    ``ball_let_go`` reads the command's loss mark, which the play configs do not set (``track_loss`` off), so there it
+    would never fire; with the mark on (a floor the ball bounces on) it would cut a window longer than 3 s and end it
+    under a name the records do not know. It also needs the motion command, which the Advanced tasks do not have."""
+    u7 = unified7_cfg()
+    cmd = env_cfg.commands.ball_throw
+    cmd.unreachable_share = share
+    cmd.unreachable_kinds = u7.UNREACHABLE_KINDS
+    cmd.unreachable_lateral_range = u7.UNREACHABLE_LATERAL_RANGE
+    cmd.unreachable_not_in_play = True
+    if synced:
+        cmd.unreachable_reference_stands = True
+
+
+# what unified7_env_cfg.apply_lively_ball and apply_bouncing_floor read or set in a config (--measured_ball)
+MEASURED_BALL_NEEDS = ("events.ball_physics.params", "events.physics_material.params",
+                       "scene.terrain.physics_material", "sim.physx")
+
+
+def floor_bounces(env_cfg) -> bool:
+    """Whether a ball rebounds from the floor of the config: the terrain's material has a restitution (0 in the tasks'
+    own configs, 0.8 with ``--measured_ball``)."""
+    material = getattr(getattr(env_cfg.scene, "terrain", None), "physics_material", None)
+    return float(getattr(material, "restitution", 0.0) or 0.0) > 0.0
+
+
+def apply_measured_ball(env_cfg):
+    """``--measured_ball``: the ball and the floor of Unified 7's training, from the drop measurement of the real ball
+    (``unified7_env_cfg.apply_lively_ball``: ball restitution 0.5-1.0, rebound from 0.1 m/s on;
+    ``apply_bouncing_floor``: floor restitution 0.8, the feet's shapes without restitution in an event of their own).
+    Call it after the scenario: the feet's event copies the robot's friction ranges as they are then (``fric_high``,
+    ``fric_low``). Raises if the config lacks something these functions touch, instead of evaluating on a ball and a
+    floor that were changed only in part."""
+    missing = []
+    for path in MEASURED_BALL_NEEDS:
+        node = env_cfg
+        for name in path.split("."):
+            node = getattr(node, name, None)
+            if node is None:
+                break
+        if node is None:
+            missing.append(path)
+    if missing:
+        raise ValueError(f"--measured_ball: the play config of {args_cli.task} has no {', '.join(missing)}, which "
+                         "unified7_env_cfg.apply_lively_ball and apply_bouncing_floor set the ball and the floor "
+                         "through")
+    lacking = [key for key in ("static_friction_range", "dynamic_friction_range", "num_buckets")
+               if key not in env_cfg.events.physics_material.params]
+    if lacking:
+        raise ValueError(f"--measured_ball: events.physics_material of {args_cli.task} has no {', '.join(lacking)}, "
+                         "which the material event of the feet copies (unified7_env_cfg.apply_bouncing_floor)")
+    u7 = unified7_cfg()
+    u7.apply_lively_ball(env_cfg)
+    u7.apply_bouncing_floor(env_cfg)
+    if not floor_bounces(env_cfg):
+        raise ValueError("--measured_ball: the floor has no restitution after unified7_env_cfg.apply_bouncing_floor")
+
+
+def apply_actuator_dynamics(env_cfg):
+    """``--action_delay_steps`` and ``--gain_scale``: the actuator dynamics of Unified 7's training (K11) at fixed
+    values or drawn from a range. Play configs have neither (no delay, nominal gains)."""
+    delay, gain = args_cli.action_delay_steps, args_cli.gain_scale
+    for name, values in (("--action_delay_steps", delay), ("--gain_scale", gain)):
+        if values is not None and (len(values) > 2 or values[0] > values[-1] or values[0] < 0):
+            raise ValueError(f"{name} takes one value or a range low high, not {values}")
+    if delay is not None:
+        action = getattr(env_cfg.actions, "JointPositionAction", None)
+        if action is None or not hasattr(action, "delay_steps_range"):
+            raise ValueError(f"--action_delay_steps: the action term of {args_cli.task} has no delay_steps_range")
+        action.delay_steps_range = (int(delay[0]), int(delay[-1]))
+    if gain is not None:
+        import unitree_rl_lab.tasks.ball_catching.mdp as ball_mdp
+        from isaaclab.managers import EventTermCfg, SceneEntityCfg
+
+        env_cfg.events.actuator_gains = EventTermCfg(
+            func=ball_mdp.randomize_actuator_gain_scale,
+            mode="startup",
+            params={"scale_range": (float(gain[0]), float(gain[-1])), "asset_cfg": SceneEntityCfg("robot")},
+        )
+
+
+def apply_recorded_windup(env_cfg):
+    """``--windup``: a ball that is reported before its throw follows a recorded wind-up of the thrower and stays
+    reported through the release, set up as by ``sim2sim/tools/record_ball_obs.py --windup``. A config that has both
+    already (Unified 7) is left as it is. Raises if no recording with a usable wind-up is found."""
+    cmd = env_cfg.commands.ball_throw
+    if cmd.windup_paths and cmd.report_through_release:
+        return
+    clips, ball_dir, source = motion_data.find_motion_data()
+    recordings = [f for f in (motion_data.ball_file_for(clip, ball_dir) for clip in clips) if f]
+    paths = motion_data.windup_paths(recordings)
+    if not paths:
+        raise ValueError(f"--windup: no ball recording with a usable wind-up ({len(recordings)} recordings for the "
+                         f"{len(clips)} clips from {source}; recordings are looked for in {ball_dir})")
+    cmd.windup_paths = paths
+    cmd.report_through_release = True
+
+
 def record_pushes(func):
     """Wrap the push event term so that the evaluation sees which robots were pushed and how hard: the largest change
     of the root's horizontal velocity (m/s) per env since the last control step, kept in ``env._eval_push``."""
@@ -261,17 +473,36 @@ def ball_lost_now(env, cmd) -> torch.Tensor:
     return (ball[:, 2] < LOST_HEIGHT) | ((ball[:, :2] - root[:, :2]).norm(dim=-1) > LOST_DISTANCE)
 
 
-def ball_lost_for(env, wait_s: float) -> torch.Tensor:
+def ball_lost_for(env, wait_s: float, floor_rule: bool = False) -> torch.Tensor:
     """Termination of ``--after_loss_s``: True once the launched ball has been lost for ``wait_s`` seconds (the
-    counter keeps running when a lost ball bounces back up)."""
+    counter keeps running when a lost ball bounces back up). With ``floor_rule`` (a floor the ball bounces on) the
+    counter also starts at the command's loss mark (``track_loss`` with ``floor_ends_throw``), which sees a ball that
+    met the floor between two control steps; the mark is set after the terminations of its step, so the counter then
+    starts one control step after the bounce."""
     cmd = env.command_manager.get_term("ball_throw")
     steps = getattr(env, "_eval_lost_steps", None)
     if steps is None:
         steps = env._eval_lost_steps = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
     steps[env.episode_length_buf <= 1] = 0  # a new episode (the step counter was reset to 0 and has run once)
     lost = cmd.launched & ball_lost_now(env, cmd)
+    if floor_rule:
+        lost = lost | cmd.throw_failed
     steps[:] = torch.where(lost | (steps > 0), steps + 1, steps)
     return steps.float() * env.step_dt >= wait_s
+
+
+def or_marked_lost(func):
+    """Wrap the ``ball_dropped`` termination for a floor the ball bounces on (without ``--after_loss_s``): it also
+    fires once the command has marked the throw as lost (``track_loss`` with ``floor_ends_throw``), which sees a ball
+    that met the floor between two control steps, where the height at the control steps misses it. The mark is set
+    after the terminations of its step, so the episode then ends one control step after the bounce. The command also
+    marks a ball too far away, but at that step ``ball_missed`` has already ended the episode."""
+
+    @functools.wraps(func)  # the termination manager checks the term's parameters against the wrapped signature
+    def dropped(env, *args, **kwargs):
+        return func(env, *args, **kwargs) | env.command_manager.get_term("ball_throw").throw_failed
+
+    return dropped
 
 
 def loss_at_clip_end(env) -> torch.Tensor:
@@ -373,13 +604,38 @@ WAIT_COLUMNS = ("wait_hand_h_m", "wait_hand_above_ref_m")
 # the ball-hand contact uses the mean of the ball's and the hand's restitution (combine mode average)
 MATERIAL_COLUMNS = ("ball_restitution", "ball_friction", "ball_mass_kg", "hand_restitution", "hand_friction",
                     "foot_friction")
+# what was drawn for the throw: the kind of a throw aimed beyond reach (--beyond_reach; empty: a throw in play);
+# Unified: the clip of its cycle is a mirrored copy (--mirrored), the cycle started in the FixStand pose (--fixstand)
+# contract 2: how the flight flag of the throw behaves (0 as the pipeline is assumed, 1 every reported ball counts as
+# flying, 2 none does; empty in the first contract)
+# the actuator dynamics of the episode (--action_delay_steps, --gain_scale; empty without them)
+DRAW_COLUMNS = ("beyond_reach", "mirrored", "fixstand_start", "flag_mode", "action_delay_steps", "gain_scale")
+# the largest share of its torque limit at which an arm joint worked while the robot waited for the throw
+ARM_TORQUE_COLUMNS = ("wait_arm_torque_max",)
 THROW_COLUMNS = ("outcome", "launched") + THROW_FIELDS + (
     "touched", "palm", "max_secured_s", "confirmed", "pushes_flight", "push_max_flight_mps", "pushes_catch",
-    "pushes_hold", "gated") + POST_LOSS_COLUMNS + ID_COLUMNS + CONTACT_COLUMNS + WAIT_COLUMNS + MATERIAL_COLUMNS
+    "pushes_hold", "gated") + POST_LOSS_COLUMNS + ID_COLUMNS + CONTACT_COLUMNS + WAIT_COLUMNS + MATERIAL_COLUMNS + (
+    DRAW_COLUMNS + ARM_TORQUE_COLUMNS)
 F = {name: k for k, name in enumerate(THROW_FIELDS)}
 LOSSES = ("ball_dropped", "ball_missed")  # the ball is lost (a time-out is no loss: in `hold` it ends a held catch)
 FALLS = ("bad_orientation", "base_height")
 TRACKING = ("anchor_pos", "anchor_ori", "ee_body_pos")  # Unified: the robot left its reference motion
+BEYOND_KINDS = ("", "lateral", "short", "over")  # values of the column beyond_reach; kept per robot as the index
+# share of its torque limit above which an arm joint counts as working too hard while the robot waits (the threshold
+# of the reward arm_torque_limit and of the plan's criterion; the keys of the report section name it as 60 %)
+ARM_TORQUE_SHARE = 0.6
+
+
+def beyond_kind(cmd, ids: torch.Tensor) -> torch.Tensor:
+    """Kind of the current throw of the robots ``ids`` as an index into BEYOND_KINDS (0: in play). Read from what the
+    command fixed of the aim point of a throw beyond reach (``BallCommand._unreachable_aim``: forward and left of the
+    root, height above the ground; NaN where the kind fixes nothing): ``lateral`` fixes the side, ``over`` a point
+    behind the robot, ``short`` one in front of it (both with a height)."""
+    aim = cmd._unreachable_aim[ids]
+    kind = torch.full((len(ids),), BEYOND_KINDS.index("short"), dtype=torch.long, device=aim.device)
+    kind[aim[:, 0] < 0.0] = BEYOND_KINDS.index("over")
+    kind[~torch.isnan(aim[:, 1])] = BEYOND_KINDS.index("lateral")
+    return kind * cmd.unreachable[ids].long()
 
 
 def window_end(why: str) -> str:
@@ -422,6 +678,36 @@ def before_launch_stats(rows: list[dict]) -> dict:
         "pct_fell_before_launch": pct(sum(x["outcome"] in FALLS for x in early)),
         "pct_left_reference_before_launch": pct(sum(x["outcome"] in TRACKING for x in early)),
         "pct_fell_at_all": pct(sum(x["outcome"] in FALLS or x["post_loss_end"] == "fell" for x in rows)),
+    }
+
+
+def outcome_split(rows: list[dict]) -> dict:
+    """For one group of throws (e.g. cycles on mirrored clips, starts in the FixStand pose): the share caught, the
+    share that ended before the launch and the share that ended after it without a catch, the last two also by
+    outcome (all in % of the group's throws; a lost ball counts as its loss, also when a fall ended the window after
+    it)."""
+    n = len(rows)
+    if n == 0:
+        return {"throws": 0}
+
+    def pct(k: int) -> float:
+        return round(100 * k / n, 2)
+
+    def by_outcome(xs: list[dict]) -> dict:
+        counts = defaultdict(int)
+        for x in xs:
+            counts[x["outcome"]] += 1
+        return {k: pct(v) for k, v in sorted(counts.items(), key=lambda kv: -kv[1])}
+
+    early = [x for x in rows if not x["launched"]]
+    late = [x for x in rows if x["launched"] and x["outcome"] != "ball_caught"]
+    return {
+        "throws": n,
+        "pct_caught": pct(n - len(early) - len(late)),
+        "pct_ended_before_launch": pct(len(early)),
+        "pct_ended_after_launch": pct(len(late)),
+        "before_launch_pct": by_outcome(early),
+        "after_launch_pct": by_outcome(late),
     }
 
 
@@ -493,7 +779,7 @@ def lean_fwd_deg(q):
 class Stats:
     """Accumulates the metrics over all envs and steps; ``report`` turns them into a dict."""
 
-    def __init__(self, ue, after_loss_s: float | None = None):
+    def __init__(self, ue, after_loss_s: float | None = None, floor_rule: bool = False):
         self.ue = ue
         self.r = r = ue.scene["robot"]
         self.cmd = ue.command_manager.get_term("ball_throw")
@@ -610,6 +896,25 @@ class Stats:
             names = list(self.motion.cfg.body_names)
             self.ref_hand = [names.index(n) for n in ("left_wrist_yaw_link", "right_wrist_yaw_link") if n in names]
         self.materials = self._env_materials()
+        # a floor the ball bounces on: a ball that has met the floor ended its attempt, and the command marks that loss
+        # (track_loss with floor_ends_throw, switched on in main), also for a bounce between two control steps
+        self.floor_rule = floor_rule
+        # per throw (DRAW_COLUMNS): the kind of a throw beyond reach (index into BEYOND_KINDS, 0: in play); Unified: the
+        # clip of the cycle is a mirrored copy, the cycle started in the FixStand pose
+        self.th_beyond = torch.zeros(N, dtype=torch.long, device=dev)
+        self.th_mirrored = torch.zeros(N, dtype=torch.bool, device=dev)
+        self.th_fixstand = torch.zeros(N, dtype=torch.bool, device=dev)
+        self.th_flag_mode = torch.full((N,), -1, dtype=torch.long, device=dev)
+        self.th_delay = torch.zeros(N, dtype=torch.long, device=dev)  # the episode's delay of the joint targets
+        self.clip_mirrored = None
+        if self.motion is not None:
+            self.clip_mirrored = torch.tensor(self.motion.motion.mirrored, dtype=torch.bool, device=dev)
+        # arm torque while waiting: per arm joint the waiting steps above ARM_TORQUE_SHARE of its limit, per waiting
+        # step the largest ratio over the arm joints (kept for the percentile), per throw the largest ratio of its wait
+        self.arm_names = [self.joint_names[j] for j in self.arm_j]
+        self.arm_hi_wait = torch.zeros(len(self.arm_j), device=dev)
+        self.arm_ratio_wait = []
+        self.th_wait_arm = torch.full((N,), float("nan"), device=dev)
         self._start_throw(torch.arange(N, device=dev))
 
     def _env_materials(self) -> dict:
@@ -686,7 +991,7 @@ class Stats:
                 # with several throws per episode the time-out only cuts the current throw off (waiting, in flight or
                 # held): no outcome, so the catch rate compares with the single-throw tasks
                 if self.multi and why == "time_out" and int(self.pl_step[i]) < 0:
-                    self.unfinished += int(bool(self.was_launched[i]))
+                    self.unfinished += int(bool(self.was_launched[i]) and int(self.th_beyond[i]) == 0)  # in play
                     continue
                 self._end_throw(i, why)
             self._cut_stances(reset)
@@ -723,15 +1028,18 @@ class Stats:
         if forces is None:
             forces = data.force_matrix_w.unsqueeze(1)
         touching = forces.norm(dim=-1).amax(dim=1).amax(dim=1) > 1.0  # (N, filter bodies)
-        self.th_touch |= live & touching.any(dim=-1)
-        palm = live & cmd.arm_contact.any(dim=-1)
+        # on a floor the ball bounces on, what it touches after it met the floor is no longer part of the attempt (it
+        # can come back up into the arms); the pushes and the gate below keep their windows
+        attempt = live & ~cmd.throw_failed if self.floor_rule else live
+        self.th_touch |= attempt & touching.any(dim=-1)
+        palm = attempt & cmd.arm_contact.any(dim=-1)
         first = palm & ~self.th_palm  # first palm contact of the throw: velocities of the step before, not after it
         if first.any():
             self.th_contact[first, 0] = self.prev_rel_vel[first].norm(dim=-1)
             self.th_contact[first, 1] = self.prev_ball_speed[first]
             self.th_contact[first, 2] = cmd.hold_distance[first]
         self.th_palm |= palm
-        self.th_both |= live & cmd.arm_contact.all(dim=-1)
+        self.th_both |= attempt & cmd.arm_contact.all(dim=-1)
         ball_vel = cmd.ball.data.root_lin_vel_w
         self.prev_rel_vel = ball_vel - r.data.body_lin_vel_w[:, self.hand_b].mean(dim=1)
         self.prev_ball_speed = ball_vel.norm(dim=-1)
@@ -836,10 +1144,16 @@ class Stats:
         # ---- after a lost ball (--after_loss_s): what the robot does until the episode ends
         if self.after_loss_s is not None:
             root, ball = r.data.root_pos_w, cmd.ball.data.root_pos_w
-            new = launched & valid & ball_lost_now(ue, cmd) & (self.pl_step < 0)
+            lost, dropped = ball_lost_now(ue, cmd), ball[:, 2] < LOST_HEIGHT
+            if self.floor_rule:
+                # the command's mark also sees a ball that met the floor between two control steps: such a ball is
+                # above LOST_HEIGHT again here, and it is dropped, not missed (too far away)
+                far = (ball[:, :2] - root[:, :2]).norm(dim=-1) > LOST_DISTANCE
+                lost, dropped = lost | cmd.throw_failed, dropped | (cmd.throw_failed & ~far)
+            new = launched & valid & lost & (self.pl_step < 0)
             if new.any():
                 self.pl_step[new] = ue.episode_length_buf[new]
-                self.pl_dropped[new] = ball[new, 2] < LOST_HEIGHT
+                self.pl_dropped[new] = dropped[new]
                 self.pl_xy[new] = root[new, :2]
             w = valid & (self.pl_step >= 0)
             if w.any():
@@ -927,12 +1241,24 @@ class Stats:
                 if m.any():
                     self.tau_hi_phase[tag] += (tau[m] > 0.8 * self.tau_lim).float().sum(dim=0)
                     cnt[f"tau_n_{tag}"] += int(m.sum())
+            # arm torque while waiting (report section waiting_arm_torque, ARM_TORQUE_COLUMNS): the torques, limits and
+            # waiting steps of the saturation above (`waiting` = not launched and settled), per arm joint as the share
+            # of its limit
+            if waiting.any():
+                arm_ratio = tau[:, self.arm_j] / self.tau_lim[self.arm_j]
+                worst = arm_ratio.amax(dim=1)
+                self.arm_hi_wait += (arm_ratio[waiting] > ARM_TORQUE_SHARE).float().sum(dim=0)
+                cnt["arm_any_hi_wait"] += int((worst[waiting] > ARM_TORQUE_SHARE).sum())
+                self.arm_ratio_wait.append(worst[waiting].cpu())
+                self.th_wait_arm = torch.where(waiting, torch.fmax(self.th_wait_arm, worst), self.th_wait_arm)
             self.valid_steps += int(valid.sum())
 
     def _end_throw(self, i: int, why: str):
         """Record the outcome of env ``i``'s current throw: ``why`` is the termination term, ``ball_caught`` or
         ``cycle_end`` (Unified: the reference clip ended first). With ``--after_loss_s`` a lost ball stays the outcome;
-        what ended the window after it (a fall, leaving the reference, ...) is recorded in the post-loss columns."""
+        what ended the window after it (a fall, leaving the reference, ...) is recorded in the post-loss columns. A
+        throw beyond reach gets its record like every throw, but the outcome counts of the report are those of the
+        throws in play."""
         L = self.lists
         post = [""] * len(POST_LOSS_COLUMNS)
         if why == "loss_clip_end" and int(self.pl_step[i]) < 0:
@@ -944,14 +1270,15 @@ class Stats:
                     round(float(self.pl_min_hand[i]), 3), int(self.pl_liftoffs[i]), round(float(self.pl_disp[i]), 3),
                     round(float(self.pl_ball_foot[i]), 3), round(float(self.pl_end_P[i]), 3), window_end(why)]
             why = lost_as
-        self.terms[why] += 1
-        L["ep_max_sec"].append(int(self.max_sec[i]))
-        L["ep_reason"].append(why)
-        if bool(self.ep_confirmed[i]):
-            L["confirmed_reason"].append(why)
-            L["hold_after_confirm"].append(int(self.ep_hold_steps[i]) * self.dt)
-        if bool(self.was_launched[i]):
-            L["drift_after_launch"].append(float((self.prev_root_xy[i] - self.launch_xy[i]).norm()))
+        if int(self.th_beyond[i]) == 0:  # a throw beyond reach is not in play: it has its record and its own section
+            self.terms[why] += 1
+            L["ep_max_sec"].append(int(self.max_sec[i]))
+            L["ep_reason"].append(why)
+            if bool(self.ep_confirmed[i]):
+                L["confirmed_reason"].append(why)
+                L["hold_after_confirm"].append(int(self.ep_hold_steps[i]) * self.dt)
+            if bool(self.was_launched[i]):
+                L["drift_after_launch"].append(float((self.prev_root_xy[i] - self.launch_xy[i]).norm()))
         params = [round(x, 4) if x == x else "" for x in self.th[i].tolist()]  # NaN: not launched
         self.throw_rows.append(
             [why, int(bool(self.was_launched[i]))] + params
@@ -959,8 +1286,21 @@ class Stats:
                int(bool(self.ep_confirmed[i])), int(self.th_push_flight[i]), round(float(self.th_push_max[i]), 3),
                int(self.th_push_catch[i]), int(self.th_push_hold[i]), int(bool(self.th_gated[i]))] + post
             + [i, int(self.th_index[i]), int(bool(self.th_shown[i])), int(bool(self.th_lost_hidden[i]))]
-            + self._contact_wait_material(i)
+            + self._contact_wait_material(i) + self._draw_and_arm_torque(i)
         )
+
+    def _draw_and_arm_torque(self, i: int) -> list:
+        """DRAW_COLUMNS and ARM_TORQUE_COLUMNS of env ``i``'s current throw: the columns of the reference cycle are
+        empty without a reference motion, the torque is empty without a counted waiting step."""
+        unified = self.motion is not None
+        ratio = float(self.th_wait_arm[i])
+        return [BEYOND_KINDS[int(self.th_beyond[i])],
+                int(bool(self.th_mirrored[i])) if unified else "",
+                int(bool(self.th_fixstand[i])) if unified else "",
+                int(self.th_flag_mode[i]) if int(self.th_flag_mode[i]) >= 0 else "",
+                int(self.th_delay[i]) if args_cli.action_delay_steps is not None else "",
+                round(float(self.ue._actuator_gain_scale[i]), 3) if args_cli.gain_scale is not None else "",
+                round(ratio, 3) if ratio == ratio else ""]  # NaN: no waiting step
 
     def _contact_wait_material(self, i: int) -> list:
         """CONTACT_COLUMNS, WAIT_COLUMNS and MATERIAL_COLUMNS of env ``i``'s current throw (empty where not known)."""
@@ -1014,6 +1354,15 @@ class Stats:
         self.th_shown[ids] = cmd._show_parked[ids]
         hidden = cmd._hide_lost[ids]
         self.th_lost_hidden[ids] = hidden if self.hide_rule else torch.zeros_like(hidden)
+        self.th_beyond[ids] = beyond_kind(cmd, ids)
+        if cmd.cfg.flight_flag:
+            self.th_flag_mode[ids] = cmd._flag_mode[ids]
+        if hasattr(self.action_term, "delay_steps"):  # drawn at the reset: read it when the throw starts
+            self.th_delay[ids] = self.action_term.delay_steps[ids]
+        if self.motion is not None:  # the cycle of the new throw: its clip and how it started
+            self.th_mirrored[ids] = self.clip_mirrored[self.motion.clip_ids[ids]]
+            self.th_fixstand[ids] = self.motion.fixed_start[ids]
+        self.th_wait_arm[ids] = float("nan")
         self.th_both[ids] = False
         self.th_contact[ids] = float("nan")
         self.th_wait_hand_sum[ids] = 0.0
@@ -1054,8 +1403,10 @@ class Stats:
 
     def throw_summary(self) -> dict:
         """How the lost balls ended (share of all throws with an outcome) and the catch rate with and without a push
-        during the flight."""
-        rows = [dict(zip(THROW_COLUMNS, x)) for x in self.throw_rows]
+        during the flight, and the further summaries of the per-throw records. Throws beyond reach are not in play:
+        they are left out of all of it but the hands while waiting, and have the section ``beyond_reach``."""
+        every = [dict(zip(THROW_COLUMNS, x)) for x in self.throw_rows]
+        rows = [x for x in every if not x["beyond_reach"]]  # the throws in play
         n = max(1, len(rows))
         lost = [x for x in rows if x["outcome"] in LOSSES]
         stages = ("never_touched", "touched", "palm", "held", "confirmed")
@@ -1101,7 +1452,7 @@ class Stats:
                     "hold_dist_m_median": quantile_of(xs, "contact_hold_dist_m", 0.5),
                     "pct_both_palms": round(100 * sum(x["both_palms"] for x in xs) / len(xs), 1) if xs else None,
                 }
-        waits = [x for x in rows if x["wait_hand_h_m"] != ""]
+        waits = [x for x in every if x["wait_hand_h_m"] != ""]  # every throw: before its launch they are all alike
         if waits:
             out["waiting_hands"] = {"throws": len(waits),
                                     "wrists_above_pelvis_m_median": quantile_of(waits, "wait_hand_h_m", 0.5)}
@@ -1113,6 +1464,62 @@ class Stats:
                     "pct_above_reference_over_0.2m": round(100 * sum(v > 0.2 for v in above) / len(above), 1),
                     "pct_above_reference_over_0.3m": round(100 * sum(v > 0.3 for v in above) / len(above), 1),
                 })
+        far = [x for x in every if x["beyond_reach"]]
+        if far:  # --beyond_reach: all of them, then kind by kind
+            out["beyond_reach"] = {"all": self._beyond_reach_stats(far)}
+            for kind in BEYOND_KINDS[1:]:
+                out["beyond_reach"][kind] = self._beyond_reach_stats([x for x in far if x["beyond_reach"] == kind])
+        # Unified: the cycles on the original clips against those on their mirrored copies (--mirrored). The turn while
+        # waiting is that of every launched throw, also beyond reach: the robot turned before it knew of the throw
+        if any(x["mirrored"] == 1 for x in every):
+            out["mirrored_clips"] = {}
+            for name, value in (("original", 0), ("mirrored", 1)):
+                group = outcome_split([x for x in rows if x["mirrored"] == value])
+                turned = [x for x in every if x["mirrored"] == value and x["turn_wait_deg"] != ""]
+                group["launches"] = len(turned)
+                group["turn_wait_deg_median"] = quantile_of(turned, "turn_wait_deg", 0.5)  # + to the left
+                group["turn_wait_abs_deg_median"] = quantile_of(
+                    [{"turn": abs(x["turn_wait_deg"])} for x in turned], "turn", 0.5)
+                out["mirrored_clips"][name] = group
+        # Unified: the cycles started in the reference's pose against those started in the FixStand pose (--fixstand)
+        if any(x["fixstand_start"] == 1 for x in every):
+            out["fixstand_starts"] = {
+                name: outcome_split([x for x in rows if x["fixstand_start"] == value])
+                for name, value in (("reference_pose", 0), ("fixstand", 1))
+            }
+        return out
+
+    def _beyond_reach_stats(self, far: list[dict]) -> dict:
+        """One group of throws beyond reach (all of them, or one kind): how many there were and how many were
+        launched; of the launched ones, how many ended by a fall or by leaving the reference (Unified's tracking
+        terminations; both also in the window after the loss), how many touched arms or torso (the filter bodies of
+        the ball's contact sensor), their outcomes and, with ``--after_loss_s``, what the robots did in the window
+        after the loss. Before its launch a throw beyond reach is like any other, so the ones that ended there are
+        only counted."""
+        launched = [x for x in far if x["launched"]]
+        k = max(1, len(launched))
+        fell = sum(x["outcome"] in FALLS or x["post_loss_end"] == "fell" for x in launched)
+        left = sum(x["outcome"] in TRACKING or x["post_loss_end"] == "left_reference" for x in launched)
+        touched = sum(x["touched"] for x in launched)
+        outcomes = defaultdict(int)
+        for x in launched:
+            outcomes[x["outcome"]] += 1
+        out = {
+            "throws": len(far),
+            "launched": len(launched),
+            "fell": fell,
+            "left_reference": left,
+            "touched_arms_or_torso": touched,
+            "pct_fell": round(100 * fell / k, 1),
+            "pct_left_reference": round(100 * left / k, 1),
+            "pct_touched_arms_or_torso": round(100 * touched / k, 1),
+            "outcomes": dict(sorted(outcomes.items(), key=lambda kv: -kv[1])),
+        }
+        if self.cmd.cfg.gate_max_deviation is not None:  # --gate_deviation: never reported to the robot
+            out["gated"] = sum(x["gated"] for x in launched)
+        post = [x for x in launched if x["lost_as"] != ""]
+        if self.after_loss_s is not None and post:
+            out["after_loss"] = self._after_loss_stats(post)
         return out
 
     def _after_loss_stats(self, post: list[dict]) -> dict:
@@ -1276,7 +1683,31 @@ class Stats:
             for i in torch.argsort(hi, descending=True)[:8].tolist()
         ]
         R.update(self.throw_summary())
+        arm = self._waiting_arm_torque()
+        if arm is not None:
+            R["waiting_arm_torque"] = arm
         return R
+
+    def _waiting_arm_torque(self) -> dict | None:
+        """Arm torque while waiting for the throw (None without a waiting step): the share of the waiting steps in
+        which any arm joint works above ARM_TORQUE_SHARE of its torque limit, the same per joint (joints above zero
+        only), and the 99.5th percentile and the maximum of the largest ratio of a step. The plan's criterion is at
+        most 0.5 % of the waiting steps for every arm joint; the share for any joint is the stricter number, and it is
+        above 0.5 % when the percentile is above ARM_TORQUE_SHARE."""
+        if not self.arm_ratio_wait:
+            return None
+        worst = torch.cat(self.arm_ratio_wait).sort().values
+        n = len(worst)
+        by_joint = {name: round(100 * k / n, 4) for name, k in zip(self.arm_names, self.arm_hi_wait.tolist())}
+        return {
+            "waiting_steps": n,
+            "pct_steps_any_joint_over_60pct": round(100 * self.cnt["arm_any_hi_wait"] / n, 4),
+            "pct_steps_over_60pct_by_joint": {
+                name: v for name, v in sorted(by_joint.items(), key=lambda kv: -kv[1]) if v > 0
+            },
+            "largest_ratio_p99.5": round(float(worst[min(n - 1, int(0.995 * n))]), 3),
+            "largest_ratio_max": round(float(worst[-1]), 3),
+        }
 
 
 def summary(R: dict) -> str:
@@ -1286,7 +1717,9 @@ def summary(R: dict) -> str:
     lines = [
         f"[eval] {R['scenario']}: {R['throws']} throws in {R['episodes']} episodes, caught {o.get('ball_caught', 0)} "
         f"%, dropped {o.get('ball_dropped', 0)} %, fell {round(fell, 2)} %, outcomes {o}"
-        + (f"; {R['unfinished_throws']} throws cut off by the time-out" if "unfinished_throws" in R else ""),
+        + (f"; {R['unfinished_throws']} throws cut off by the time-out" if "unfinished_throws" in R else "")
+        + (f"; throws in play only, {R['beyond_reach']['all']['throws']} throws beyond reach are counted apart"
+           if "beyond_reach" in R else ""),
         f"[eval] feet: tilt in contact L {R['foot_tilt_L']['mean_deg']}° / R {R['foot_tilt_R']['mean_deg']}°, "
         f"gliding {R['feet_wait']['pct_contact_steps_gliding']} % (wait) / {R['feet_ball']['pct_contact_steps_gliding']} % "
         f"(ball), lift-offs {R['feet_wait']['liftoffs_per_s']}/s (wait) / {R['feet_ball']['liftoffs_per_s']}/s (ball)",
@@ -1349,6 +1782,37 @@ def summary(R: dict) -> str:
             f"{ns.get('pct_fell_before_launch')} %, left the reference {s.get('pct_left_reference_before_launch')} / "
             f"{ns.get('pct_left_reference_before_launch')} %)"
         )
+    if "beyond_reach" in R:
+        for kind, b in R["beyond_reach"].items():
+            lines.append(
+                f"[eval] throws beyond reach, {kind}: {b['throws']} throws, {b['launched']} launched; of these fell "
+                f"{b['fell']}, left the reference {b['left_reference']}, touched arms or torso "
+                f"{b['touched_arms_or_torso']}, outcomes {b['outcomes']}"
+                + (f", gated {b['gated']}" if "gated" in b else "")
+                + (f", how the windows after the loss ended {b['after_loss'].get('window_end_pct')} (%)"
+                   if "after_loss" in b else "")
+            )
+    for key, title in (("mirrored_clips", "clips, original / mirrored"),
+                       ("fixstand_starts", "cycle started in the reference's pose / in the FixStand pose")):
+        if key in R:
+            a, b = R[key].values()
+            lines.append(
+                f"[eval] {title}: {a['throws']} / {b['throws']} throws in play, caught {a.get('pct_caught')} / "
+                f"{b.get('pct_caught')} %, ended before the launch {a.get('pct_ended_before_launch')} / "
+                f"{b.get('pct_ended_before_launch')} % ({a.get('before_launch_pct')} / {b.get('before_launch_pct')}), "
+                f"ended after it {a.get('pct_ended_after_launch')} / {b.get('pct_ended_after_launch')} %"
+                + (f", turned while waiting {a['turn_wait_deg_median']} / {b['turn_wait_deg_median']}° (median, + to "
+                   f"the left; absolute {a['turn_wait_abs_deg_median']} / {b['turn_wait_abs_deg_median']}°)"
+                   if "turn_wait_deg_median" in a else "")
+            )
+    if "waiting_arm_torque" in R:
+        a = R["waiting_arm_torque"]
+        lines.append(
+            f"[eval] arm torque while waiting: an arm joint above 60 % of its torque limit in "
+            f"{a['pct_steps_any_joint_over_60pct']} % of the {a['waiting_steps']} waiting steps (criterion: at most "
+            f"0.5 % for every joint), per joint {a['pct_steps_over_60pct_by_joint']}, largest ratio of a step: 99.5th "
+            f"percentile {a['largest_ratio_p99.5']}, maximum {a['largest_ratio_max']}"
+        )
     return "\n".join(lines)
 
 
@@ -1365,9 +1829,34 @@ def main():
     if args_cli.no_push:
         env_cfg.events.push_robot = None
     synced = type(env_cfg.commands.ball_throw).__name__ == "SyncedBallCommandCfg"  # Unified
+    # what Unified 7 trains on and its play config leaves out; after the scenario, whose robot friction the measured
+    # floor takes over for the feet
+    if (args_cli.mirrored or args_cli.fixstand is not None) and not synced:
+        raise ValueError("--mirrored and --fixstand need a task with a reference motion (Unified)")
+    if args_cli.beyond_reach is not None:
+        apply_beyond_reach(env_cfg, args_cli.beyond_reach, synced)
+    if args_cli.measured_ball:
+        apply_measured_ball(env_cfg)
+    if args_cli.mirrored and not any(env_cfg.commands.motion.motion_mirrored or ()):  # else: the config has them
+        unified7_cfg().apply_mirrored_clips(env_cfg)
+    if args_cli.fixstand is not None:
+        unified7_cfg().apply_fixstand_starts(env_cfg)
+        env_cfg.commands.motion.start_pose_prob = args_cli.fixstand
+    if args_cli.windup:
+        apply_recorded_windup(env_cfg)
+    apply_actuator_dynamics(env_cfg)
+    # a floor the ball bounces on (--measured_ball): a ball that has met the floor ends its attempt. The command marks
+    # that loss, also when the ball bounced between two control steps, and lets nothing count as held, confirmed or
+    # completed after it; the ball_dropped termination of both paths below and the records read the mark
+    floor_rule = floor_bounces(env_cfg)
+    if floor_rule:
+        env_cfg.commands.ball_throw.track_loss = True
+        env_cfg.commands.ball_throw.floor_ends_throw = True
     if args_cli.after_loss_s is not None:
         # a lost ball no longer ends the episode at once: it runs on for after_loss_s and then ends as the loss
-        env_cfg.terminations.ball_dropped = DoneTerm(func=ball_lost_for, params={"wait_s": args_cli.after_loss_s})
+        env_cfg.terminations.ball_dropped = DoneTerm(
+            func=ball_lost_for, params={"wait_s": args_cli.after_loss_s, "floor_rule": floor_rule}
+        )
         env_cfg.terminations.ball_missed = None
         if synced:
             # Unified: the window ends at the clip end at the latest (next cycle); the term comes after ball_dropped,
@@ -1375,6 +1864,13 @@ def main():
             env_cfg.terminations.loss_clip_end = DoneTerm(func=loss_at_clip_end)
             motion_cfg = env_cfg.commands.motion
             motion_cfg.start_bin_failure_terms = list(motion_cfg.start_bin_failure_terms) + ["loss_clip_end"]
+    elif floor_rule:
+        # a lost ball ends the episode at once, as before; the height at the control steps can miss a bounce
+        dropped = getattr(env_cfg.terminations, "ball_dropped", None)
+        if dropped is None:
+            raise ValueError(f"the play config of {args_cli.task} has no ball_dropped termination to end a throw whose "
+                             "ball met the floor (the floor of the config has a restitution)")
+        dropped.func = or_marked_lost(dropped.func)
     if args_cli.hide_lost_ball is not None:
         env_cfg.commands.ball_throw.hide_lost_ball_below = 0.4
         env_cfg.commands.ball_throw.hide_lost_ball_beyond = 3.0
@@ -1425,7 +1921,7 @@ def main():
 
         with torch.inference_mode():
             obs = env.get_observations()
-            stats = Stats(env.unwrapped, args_cli.after_loss_s)
+            stats = Stats(env.unwrapped, args_cli.after_loss_s, floor_rule)
             for _ in range(steps):
                 obs, _, _, _ = env.step(policy(obs))
                 stats.step()
@@ -1435,7 +1931,10 @@ def main():
                   "hold_rules_progress": args_cli.hold_rules_progress, "curriculum_values": curriculum,
                   "after_loss_s": args_cli.after_loss_s, "hide_lost_ball": args_cli.hide_lost_ball,
                   "show_ball_before_throw": args_cli.show_ball_before_throw, "fixed_throws": args_cli.fixed_throws,
-                  "no_push": args_cli.no_push})
+                  "no_push": args_cli.no_push, "beyond_reach_share": args_cli.beyond_reach,
+                  "measured_ball": args_cli.measured_ball, "mirrored": args_cli.mirrored,
+                  "fixstand_share": args_cli.fixstand, "windup": args_cli.windup, "floor_rule": floor_rule,
+                  "action_delay_steps": args_cli.action_delay_steps, "gain_scale": args_cli.gain_scale})
         os.makedirs(os.path.dirname(os.path.abspath(args_cli.out)), exist_ok=True)
         with open(args_cli.out + ".json", "w") as f:
             json.dump(R, f, indent=1)

@@ -19,7 +19,9 @@ episode, what was drawn for robot and throw, the time to the launch, the forces 
 
 With the contract comes the perception the Unified-7 plan assumes for the live pipeline (decision 4 of its Section 8,
 oriented on Phillip's bridge and deploy term): the velocity is the difference of two VICON samples, a ball hidden in
-the catch box stays hidden for the rest of the throw, and the flight flag is wrong in 2 % of the throws.
+the catch box stays hidden for the rest of the throw (if lost balls are hidden at all), the flight flag is wrong in
+2 % of the throws, and while a measurement is missing a slow ball that is not flagged as flying keeps its last value
+instead of being coasted with gravity.
 """
 
 from __future__ import annotations
@@ -95,3 +97,4 @@ def apply_contract_2(cfg, critic: type):
     cmd.flight_flag_error_prob = FLIGHT_FLAG_ERROR_PROB
     cmd.obs_vel_fd_dt = VICON_DT
     cmd.hide_after_catch_zone = True
+    cmd.coast_only_in_flight = True
