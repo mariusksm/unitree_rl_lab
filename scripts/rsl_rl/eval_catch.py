@@ -29,6 +29,10 @@ before the env is built:
              mean horizontal speed capped at 8.5 m/s (Advanced only)
   unreachable throws aimed up to ±1.0 m sideways, most of them beyond the arms' reach (E trains up to ±0.45 m): does the
              robot stay upright when it cannot catch? (Advanced only; best with --after_loss_s)
+  realistic  throws as the recorded ones, drawn directly: released 2.5-3.5 m in front of the robot (±15° off its
+             heading), on the recordings' arc (apex 1.75-2.1 m), aimed where the clips catch (A's ranges: 0.15-0.40 m
+             in front, -0.10..+0.17 m to the side, 0.85-1.28 m high). The pushes stay as in the task; the acceptance
+             table reads the throws without a push during the flight (Advanced only)
 
 A lost ball (dropped below 0.1 m or 6 m away) ends the episode in every task, so nothing after it is trained or
 measured. ``--after_loss_s T`` keeps the episode running for T seconds after the loss and records what the robot does
@@ -138,6 +142,20 @@ episode; ``--gain_scale S`` scales stiffness and damping of all joints, ``--gain
 robot. Per-throw columns ``action_delay_steps`` and ``gain_scale``. With contract 2 the column ``flag_mode`` says how
 the flight flag of the throw behaved (0 as assumed, 1 every reported ball counts as flying, 2 none does).
 
+``--until_losses N`` ends the run as soon as N lost balls have their window after the loss on record (needs
+``--after_loss_s``; throws beyond reach count), or after ``--steps`` at the latest: the safety rows of the acceptance
+suite need a number of losses, not of throws. ``steps`` in the report is what ran.
+
+The force of the ball on each palm while it is held (the hands' ``wrist_yaw_link`` columns of the ball's contact
+sensor, per control step and palm): ``held.palm_force_N_median`` and ``_p90``.
+
+Two options test what the evaluation itself assumes (pilot 2 of the Unified-7 plan). ``--physics_dt_ms MS`` runs the
+physics at a smaller step than the task's 5 ms (2.5: twice as many steps; the task's step must be a whole multiple of
+it) at the same control rate. What the configs count in physics steps is scaled with it: the decimation, the history of
+the contact sensors and the delay of the joint targets (``--action_delay_steps`` and the column ``action_delay_steps``
+keep counting steps of the task's size). ``--action_noise`` draws the actions from the actor's distribution, as the
+training does, instead of taking its mean; the report then has ``action_std_mean``.
+
 The runner is built for inference only (``cli_args.for_inference``): AnchoredPPO's masked anchor, which needs ball
 indices that only ``train.py`` fills in, is switched off, so Advanced-S and the chain-v2 tasks can be evaluated too.
 
@@ -181,7 +199,9 @@ from isaaclab.app import AppLauncher
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cli_args  # isort: skip
 
-SCENARIOS = ("base", "fric_high", "fric_low", "hold", "wait", "push", "lateral", "delay", "arcs", "unreachable")
+SCENARIOS = ("base", "fric_high", "fric_low", "hold", "wait", "push", "lateral", "delay", "arcs", "unreachable",
+             "realistic")
+CLIP_THROWS_ONLY = ("lateral", "arcs", "unreachable", "realistic")  # not for tasks whose throws follow the clip
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--task", type=str, default="Unitree-G1-29dof-BallCatch-Advanced-A")
@@ -236,13 +256,21 @@ parser.add_argument("--action_delay_steps", type=int, nargs="+", default=None, m
 parser.add_argument("--gain_scale", type=float, nargs="+", default=None, metavar="S",
                     help="Stiffness and damping of all joints times S; two values: one factor per robot from that "
                          "range, as Unified 7 trains 0.8 1.2 (column gain_scale).")
+parser.add_argument("--until_losses", type=int, default=None, metavar="N",
+                    help="End the run once N lost balls have their window after the loss on record (needs "
+                         "--after_loss_s), at the latest after --steps.")
+parser.add_argument("--physics_dt_ms", type=float, default=None, metavar="MS",
+                    help="Physics step in ms instead of the task's 5 (a whole fraction of it, e.g. 2.5), same control "
+                         "rate: decimation, contact histories and the delay of the joint targets are scaled with it.")
+parser.add_argument("--action_noise", action="store_true", default=False,
+                    help="Draw the actions from the actor's distribution, as the training does, instead of its mean.")
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 if args_cli.video:
     args_cli.enable_cameras = True
 # checked before Isaac Sim starts: once it runs, closing it ends the process without printing an error
-if "Unified" in args_cli.task and args_cli.scenario in ("lateral", "arcs", "unreachable"):
+if "Unified" in args_cli.task and args_cli.scenario in CLIP_THROWS_ONLY:
     print(f"[eval] scenario '{args_cli.scenario}' does not apply to {args_cli.task}: its throws follow the reference "
           "clip (launch time and aim from the recording)", flush=True)
     sys.exit(2)
@@ -255,6 +283,9 @@ for _option in ("beyond_reach", "fixstand"):
     if _share is not None and not 0.0 <= _share <= 1.0:
         print(f"[eval] --{_option} takes a share between 0 and 1, not {_share}", flush=True)
         sys.exit(2)
+if args_cli.until_losses is not None and args_cli.after_loss_s is None:
+    print("[eval] --until_losses needs --after_loss_s: it counts the windows after a loss", flush=True)
+    sys.exit(2)
 if args_cli.windup and not args_cli.show_ball_before_throw:
     print("[eval] --windup needs --show_ball_before_throw: only a ball that is reported before its throw has a "
           "wind-up", flush=True)
@@ -295,7 +326,7 @@ BALL_CONTACT_LINKS = [
 
 def apply_scenario(env_cfg, name: str):
     synced = type(env_cfg.commands.ball_throw).__name__ == "SyncedBallCommandCfg"
-    if synced and name in ("lateral", "arcs", "unreachable"):
+    if synced and name in CLIP_THROWS_ONLY:
         raise ValueError(f"scenario '{name}' does not apply to a task whose throws follow the reference clip")
     if name == "base":
         return
@@ -329,6 +360,16 @@ def apply_scenario(env_cfg, name: str):
     elif name == "unreachable":
         env_cfg.commands.ball_throw.target_lateral_range = (-1.0, 1.0)
         env_cfg.commands.ball_throw.target_lateral_range_hard = None
+    elif name == "realistic":
+        cmd = env_cfg.commands.ball_throw
+        cmd.frontal_share = 1.0
+        cmd.frontal_distance_range = (2.5, 3.5)
+        cmd.frontal_direction_range = (-math.radians(15.0), math.radians(15.0))
+        # aim and arc: the tasks' easy ranges (A's, calibrated on the recorded throws), without E's staging to the hard
+        cmd.target_forward_range_hard = None
+        cmd.target_lateral_range_hard = None
+        cmd.target_height_range_hard = None
+        cmd.apex_height_range_hard = None
 
 
 def unified7_cfg():
@@ -425,6 +466,43 @@ def apply_actuator_dynamics(env_cfg):
             mode="startup",
             params={"scale_range": (float(gain[0]), float(gain[-1])), "asset_cfg": SceneEntityCfg("robot")},
         )
+
+
+PHYSICS_SUBSTEPS = 1  # physics steps of this evaluation per physics step of the task's config (--physics_dt_ms)
+
+
+def apply_physics_step(env_cfg, dt_ms: float | None) -> int:
+    """``--physics_dt_ms``: a smaller physics step at the same control rate. What the configs count in physics steps is
+    scaled with it: the decimation, the history of every contact sensor (the ball sensor's covers one control step; the
+    hold rules and the flight flag read it per physics step), a sensor period that was tied to the physics step, and the
+    delay range of the joint targets (K11). Call it after the options that set those. Returns how many physics steps
+    now make one of the task's."""
+    global PHYSICS_SUBSTEPS
+    if dt_ms is None:
+        return 1
+    old_dt = float(env_cfg.sim.dt)
+    ratio = old_dt / (dt_ms * 1e-3)
+    n = round(ratio)
+    if n < 1 or abs(ratio - n) > 1e-6:
+        raise ValueError(f"--physics_dt_ms {dt_ms}: the task's physics step of {old_dt * 1e3:g} ms must be a whole "
+                         "multiple of it")
+    if n == 1:
+        return 1
+    from isaaclab.sensors import ContactSensorCfg
+
+    env_cfg.sim.dt = old_dt / n
+    env_cfg.decimation = int(env_cfg.decimation) * n
+    env_cfg.sim.render_interval = env_cfg.decimation
+    for sensor in vars(env_cfg.scene).values():
+        if isinstance(sensor, ContactSensorCfg):
+            sensor.history_length = int(sensor.history_length) * n
+            if abs(float(sensor.update_period) - old_dt) < 1e-9:
+                sensor.update_period = env_cfg.sim.dt
+    action = getattr(env_cfg.actions, "JointPositionAction", None)
+    if action is not None and hasattr(action, "delay_steps_range"):
+        action.delay_steps_range = tuple(int(steps) * n for steps in action.delay_steps_range)
+    PHYSICS_SUBSTEPS = n
+    return n
 
 
 def apply_recorded_windup(env_cfg):
@@ -817,6 +895,10 @@ class Stats:
         self.cnt = defaultdict(int)
         self.terms = defaultdict(int)
         self.lists = defaultdict(list)
+        self.post_losses = 0  # lost balls whose window after the loss is on record (--until_losses)
+        # force of the held ball on each palm (the hands are the wrist_yaw links): histogram, 0.25 N bins up to 200 N
+        self.palm_cols = [j for label, j in self.bc_links if label.endswith("_wyaw")]
+        self.palm_hist = torch.zeros(800, device=dev)
         self.in_stance = torch.zeros(N, 2, dtype=torch.bool, device=dev)
         self.st_xy = torch.zeros(N, 2, 2, device=dev)
         self.st_yaw = torch.zeros(N, 2, device=dev)
@@ -1200,6 +1282,8 @@ class Stats:
                 cnt["ball_torso_over_50"] += int((fm[:, self.bc_torso] > 50.0).sum())
             for nm, j in self.bc_links:
                 cnt[f"c_{nm}"] += int((fm[:, j] > 0.1).sum())
+            if self.palm_cols:
+                self.palm_hist += torch.histc(fm[:, self.palm_cols].flatten().clamp(max=199.9), bins=800, min=0.0, max=200.0)
             # hold definition of 2026-11-01 (BallCommand.contact_map): distance to the hold point, graded quality,
             # forbidden and support contacts
             acc["hold_distance"] += float(cmd.hold_distance[sec].sum())
@@ -1270,6 +1354,7 @@ class Stats:
                     round(float(self.pl_min_hand[i]), 3), int(self.pl_liftoffs[i]), round(float(self.pl_disp[i]), 3),
                     round(float(self.pl_ball_foot[i]), 3), round(float(self.pl_end_P[i]), 3), window_end(why)]
             why = lost_as
+            self.post_losses += 1
         if int(self.th_beyond[i]) == 0:  # a throw beyond reach is not in play: it has its record and its own section
             self.terms[why] += 1
             L["ep_max_sec"].append(int(self.max_sec[i]))
@@ -1358,7 +1443,7 @@ class Stats:
         if cmd.cfg.flight_flag:
             self.th_flag_mode[ids] = cmd._flag_mode[ids]
         if hasattr(self.action_term, "delay_steps"):  # drawn at the reset: read it when the throw starts
-            self.th_delay[ids] = self.action_term.delay_steps[ids]
+            self.th_delay[ids] = self.action_term.delay_steps[ids] // PHYSICS_SUBSTEPS  # in the task's steps
         if self.motion is not None:  # the cycle of the new throw: its clip and how it started
             self.th_mirrored[ids] = self.clip_mirrored[self.motion.clip_ids[ids]]
             self.th_fixstand[ids] = self.motion.fixed_start[ids]
@@ -1652,6 +1737,10 @@ class Stats:
             "pct_forbidden_contact": round(100 * cnt["held_forbidden"] / s, 1),
             "pct_support_contact": round(100 * cnt["held_support"] / s, 1),
         }
+        if self.palm_cols and float(self.palm_hist.sum()) > 0:
+            share = torch.cumsum(self.palm_hist, dim=0) / self.palm_hist.sum()
+            for name, q in (("median", 0.5), ("p90", 0.9)):  # upper edge of the bin the quantile falls into
+                R["held"][f"palm_force_N_{name}"] = round(0.25 * (int((share < q).sum()) + 1), 2)
         h = max(1, cnt["hands"])
         R["in_hands"] = {
             "steps": cnt["hands"],
@@ -1845,6 +1934,10 @@ def main():
     if args_cli.windup:
         apply_recorded_windup(env_cfg)
     apply_actuator_dynamics(env_cfg)
+    physics_substeps = apply_physics_step(env_cfg, args_cli.physics_dt_ms)  # after the delay of the joint targets
+    if physics_substeps > 1:
+        print(f"[eval] physics step {env_cfg.sim.dt * 1e3:g} ms, decimation {env_cfg.decimation} "
+              f"({physics_substeps} steps per step of the task's config)", flush=True)
     # a floor the ball bounces on (--measured_ball): a ball that has met the floor ends its attempt. The command marks
     # that loss, also when the ball bounced between two control steps, and lets nothing count as held, confirmed or
     # completed after it; the ball_dropped termination of both paths below and the records read the mark
@@ -1922,10 +2015,15 @@ def main():
         with torch.inference_mode():
             obs = env.get_observations()
             stats = Stats(env.unwrapped, args_cli.after_loss_s, floor_rule)
-            for _ in range(steps):
-                obs, _, _, _ = env.step(policy(obs))
+            for step in range(steps):
+                # --action_noise: sampled as in training (the wrapper clips the actions as it does there)
+                obs, _, _, _ = env.step(policy(obs, stochastic_output=True) if args_cli.action_noise else policy(obs))
                 stats.step()
+                if args_cli.until_losses is not None and stats.post_losses >= args_cli.until_losses:
+                    steps = step + 1
+                    break
             R = stats.report(args_cli.scenario)
+            action_std = round(float(policy.output_std.mean()), 4) if args_cli.action_noise else None
         R.update({"task": args_cli.task, "checkpoint": args_cli.checkpoint, "num_envs": args_cli.num_envs,
                   "steps": steps, "curriculum_progress": args_cli.curriculum_progress,
                   "hold_rules_progress": args_cli.hold_rules_progress, "curriculum_values": curriculum,
@@ -1934,7 +2032,10 @@ def main():
                   "no_push": args_cli.no_push, "beyond_reach_share": args_cli.beyond_reach,
                   "measured_ball": args_cli.measured_ball, "mirrored": args_cli.mirrored,
                   "fixstand_share": args_cli.fixstand, "windup": args_cli.windup, "floor_rule": floor_rule,
-                  "action_delay_steps": args_cli.action_delay_steps, "gain_scale": args_cli.gain_scale})
+                  "action_delay_steps": args_cli.action_delay_steps, "gain_scale": args_cli.gain_scale,
+                  "physics_dt_ms": round(env_cfg.sim.dt * 1e3, 4), "decimation": int(env_cfg.decimation),
+                  "action_noise": args_cli.action_noise, "action_std_mean": action_std,
+                  "until_losses": args_cli.until_losses})
         os.makedirs(os.path.dirname(os.path.abspath(args_cli.out)), exist_ok=True)
         with open(args_cli.out + ".json", "w") as f:
             json.dump(R, f, indent=1)
